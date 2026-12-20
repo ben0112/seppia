@@ -102,13 +102,15 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4(float (&d)[4], const uint32_t
 
 __global__ void __launch_bounds__(256)
 quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int cols,
-                           uint8_t* __restrict__ out_codes, uint8_t* __restrict__ out_scales) {
+                           uint8_t* __restrict__ out_codes, uint8_t* __restrict__ out_scales,
+                           uint32_t* __restrict__ done_cnt, int m_tiles) {
     const int tid = static_cast<int>(threadIdx.x);
     const int blk_in_cta = tid >> 2;
     const int sub = tid & 3;
     const int n_blks = cols >> 5;
     const int kb = static_cast<int>(blockIdx.y) * 64 + blk_in_cta;
     const int r = static_cast<int>(blockIdx.x);
+    if (done_cnt != nullptr && blockIdx.y == 0 && tid == 0 && r < m_tiles) done_cnt[r] = 0u;
     pdl_wait();
     if (r >= rows || kb >= n_blks) {
         pdl_trigger();
@@ -193,6 +195,7 @@ struct BlockGemmArgs {
     const uint8_t* a_scales = nullptr;
     const float* a_factors = nullptr;
     uint16_t* out_bf16 = nullptr;
+    uint32_t* done_cnt = nullptr;
     float global_scale = 1.0f;
     int m = 0;
     int n = 0;
@@ -559,6 +562,21 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
     store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
                                                lane, nullptr, col_scales, 1.0f, g.epi.act_clamp,
                                                g.out_bf16);
+    if constexpr (k_tm == 128) {
+        if (g.done_cnt != nullptr) {
+            __syncthreads();
+            auto* s_last = reinterpret_cast<uint32_t*>(smem);
+            if (tid == 0) {
+                s_last[0] = (atomicAdd(g.done_cnt + blockIdx.y, 1u) + 1u == gridDim.x) ? 1u : 0u;
+            }
+            __syncthreads();
+            if (s_last[0] != 0u) {
+                const std::size_t row_bytes = static_cast<std::size_t>(g.k);
+                l2::discard_range_128b(g.a_codes + static_cast<std::size_t>(m0) * row_bytes,
+                                       static_cast<std::size_t>(m_lim) * row_bytes, tid, k_nt);
+            }
+        }
+    }
 }
 
 template <int k_tm, DenseEpilogueKind k_epi>
@@ -749,6 +767,21 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
                                                lane, g.a_factors, nullptr, g.global_scale,
                                                g.epi.act_clamp, g.out_bf16);
+    if constexpr (k_tm == 128) {
+        if (g.done_cnt != nullptr) {
+            __syncthreads();
+            auto* s_last = reinterpret_cast<uint32_t*>(smem);
+            if (tid == 0) {
+                s_last[0] = (atomicAdd(g.done_cnt + blockIdx.y, 1u) + 1u == gridDim.x) ? 1u : 0u;
+            }
+            __syncthreads();
+            if (s_last[0] != 0u) {
+                const std::size_t row_bytes = static_cast<std::size_t>(g.k >> 1);
+                l2::discard_range_128b(g.a_codes + static_cast<std::size_t>(m0) * row_bytes,
+                                       static_cast<std::size_t>(m_lim) * row_bytes, tid, k_nt);
+            }
+        }
+    }
 }
 
 template <DenseFormat k_fmt, DenseEpilogueKind k_epi>
@@ -853,6 +886,9 @@ std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexce
     if (m <= 0 || w.cols <= 0 || (w.cols % 128) != 0 || !is_block_gemm_120a_format(w.format)) {
         return 0;
     }
+    const std::size_t m_tiles = static_cast<std::size_t>((m + 127) / 128);
+    const std::size_t done_bytes =
+        (m >= 128) ? math::align_up(m_tiles * sizeof(uint32_t), std::size_t{256}) : 0u;
     if (w.format == DenseFormat::nvfp4) {
         const std::size_t code_bytes = math::align_up(
             static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 1), std::size_t{256});
@@ -860,13 +896,13 @@ std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexce
             static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 4), std::size_t{256});
         const std::size_t factor_bytes =
             math::align_up(static_cast<std::size_t>(m) * sizeof(float), std::size_t{256});
-        return code_bytes + scale_bytes + factor_bytes;
+        return code_bytes + scale_bytes + factor_bytes + done_bytes;
     }
     const std::size_t code_bytes = math::align_up(
         static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols), std::size_t{256});
     const std::size_t scale_bytes = math::align_up(
         static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 5), std::size_t{256});
-    return code_bytes + scale_bytes;
+    return code_bytes + scale_bytes + done_bytes;
 }
 
 void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
@@ -881,15 +917,26 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
     SEPPIA_CHECK(ws_bytes >= need, "dense::block_gemm_120a: workspace too small");
 
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_discard = !use_pdl && m >= 128;
+    const int m_tiles = (m + 127) / 128;
     auto* base = static_cast<std::byte*>(ws);
     if (w.format == DenseFormat::nvfp4) {
         const std::size_t code_bytes = math::align_up(
             static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 1), std::size_t{256});
         const std::size_t scale_bytes = math::align_up(
             static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 4), std::size_t{256});
+        const std::size_t factor_bytes =
+            math::align_up(static_cast<std::size_t>(m) * sizeof(float), std::size_t{256});
         auto* a_codes = reinterpret_cast<uint8_t*>(base);
         auto* a_scales = reinterpret_cast<uint8_t*>(base + code_bytes);
         auto* a_factors = reinterpret_cast<float*>(base + code_bytes + scale_bytes);
+        uint32_t* done_cnt =
+            use_discard ? reinterpret_cast<uint32_t*>(base + code_bytes + scale_bytes + factor_bytes)
+                        : nullptr;
+        if (done_cnt != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(done_cnt, 0, static_cast<std::size_t>(m_tiles) * sizeof(uint32_t),
+                                       stream));
+        }
         nvfp4::launch_quantize_bf16(static_cast<const uint16_t*>(x_bf16), m, w.cols, a_codes,
                                     a_scales, a_factors, stream,
                                     "dense::block_gemm_120a: nvfp4 quantize");
@@ -899,6 +946,7 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
                               a_scales,
                               a_factors,
                               static_cast<uint16_t*>(out_bf16),
+                              done_cnt,
                               w.global_scale,
                               m,
                               w.rows,
@@ -917,12 +965,17 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
 
     const std::size_t code_bytes = math::align_up(
         static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols), std::size_t{256});
+    const std::size_t scale_bytes = math::align_up(
+        static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 5), std::size_t{256});
     auto* a_codes = reinterpret_cast<uint8_t*>(base);
     auto* a_scales = reinterpret_cast<uint8_t*>(base + code_bytes);
+    uint32_t* done_cnt =
+        use_discard ? reinterpret_cast<uint32_t*>(base + code_bytes + scale_bytes) : nullptr;
     const int n_blks = w.cols >> 5;
     const dim3 qgrid(static_cast<unsigned>(m), static_cast<unsigned>((n_blks + 63) / 64));
     CUDA_CHECK(pdl_launch(quantize_mxfp8_bf16_kernel, qgrid, dim3(256), 0, stream, use_pdl,
-                          static_cast<const uint16_t*>(x_bf16), m, w.cols, a_codes, a_scales));
+                          static_cast<const uint16_t*>(x_bf16), m, w.cols, a_codes, a_scales,
+                          done_cnt, m_tiles));
 
     const BlockGemmArgs g{static_cast<const uint8_t*>(w.data),
                           w.scales,
@@ -930,6 +983,7 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
                           a_scales,
                           nullptr,
                           static_cast<uint16_t*>(out_bf16),
+                          done_cnt,
                           1.0f,
                           m,
                           w.rows,

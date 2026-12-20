@@ -6,6 +6,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/moe/wgemm_mx_common.cuh"
 
 #include <cmath>
@@ -187,10 +188,10 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
-    const int e = tile.expert;
-    const int pb = tile.pair_begin;
-    const int n = tile.pairs;
+    const TileDesc* const tile_p = g.w.tiles + tile_idx;
+    const int e = tile_p->expert;
+    const int pb = tile_p->pair_begin;
+    const int n = tile_p->pairs;
     if (n <= 0) return;
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
@@ -382,6 +383,22 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     __syncthreads();
     store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_softcap>(smem, acc, n, pb, n0, tid, warp_m,
                                                               warp_n, lane, g);
+    if constexpr (k_mode == WgemmMode::down) {
+        __syncthreads();
+        auto* s_last = reinterpret_cast<uint32_t*>(smem);
+        if (tid == 0) {
+            const int prev = atomicAdd(&g.w.tiles[tile_idx].pad, 1);
+            const bool last = (prev + 1 == ntiles_n);
+            if (last) g.w.tiles[tile_idx].pad = 0;
+            s_last[0] = last ? 1u : 0u;
+        }
+        __syncthreads();
+        if (s_last[0] != 0u) {
+            const std::size_t row_bytes = static_cast<std::size_t>(k_cols);
+            l2::discard_range_128b(g.a_codes + static_cast<std::size_t>(pb) * row_bytes,
+                                   static_cast<std::size_t>(n) * row_bytes, tid, k_nt);
+        }
+    }
 }
 
 template <ExpertFormat k_f, WgemmMode k_mode>
