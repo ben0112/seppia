@@ -76,15 +76,17 @@ PrefillGemmKind pick_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayo
                                   const kernels::moe::LaunchPolicy& policy,
                                   const kernels::moe::Shape& shape, bool force_bf16) noexcept {
     if (force_bf16) return PrefillGemmKind::bf16;
-    if (kernels::moe::wgemm_nvfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens >= k_w4a4_min_tokens ? PrefillGemmKind::nvfp4 : PrefillGemmKind::bf16;
+    if (tokens >= k_w4a4_min_tokens &&
+        kernels::moe::wgemm_nvfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::nvfp4;
     }
-    if (kernels::moe::wgemm_mxfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens >= k_w4a4_min_tokens ? PrefillGemmKind::mxfp4_120a : PrefillGemmKind::bf16;
+    if (tokens >= k_w4a4_min_tokens &&
+        kernels::moe::wgemm_mxfp4_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::mxfp4_120a;
     }
-    if (kernels::moe::wgemm_mxfp8_120a_supported(fmt, layout, is_gate_up, policy, shape)) {
-        return tokens > kernels::moe::k_max_decode_m ? PrefillGemmKind::mxfp8_120a
-                                                     : PrefillGemmKind::bf16;
+    if (tokens > kernels::moe::k_max_decode_m &&
+        kernels::moe::wgemm_mxfp8_120a_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::mxfp8_120a;
     }
     if (kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape)) {
         return PrefillGemmKind::fp8;
@@ -92,8 +94,7 @@ PrefillGemmKind pick_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayo
     if (kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape)) {
         return PrefillGemmKind::q8;
     }
-    if (!policy.has_fp8 &&
-        kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape)) {
+    if (kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape)) {
         return PrefillGemmKind::int8;
     }
     return PrefillGemmKind::bf16;
@@ -164,16 +165,24 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp4)
             ? k_w4a4_min_tokens
             : (kernels::moe::k_max_decode_m + 1);
-    if (!c.is_measuring() && is_block_scaled_moe_fmt(fmt) && tokens >= mma_min_tokens) {
-        const bool hit_120a = (kind == PrefillGemmKind::nvfp4 ||
-                               kind == PrefillGemmKind::mxfp4_120a ||
-                               kind == PrefillGemmKind::mxfp8_120a);
-        if (hit_120a) {
-            perf::state().moe_mma.hit(true);
-        } else if (policy.block_scaled_mma) {
-            perf::state().moe_mma.hit(
-                false, force_bf16 ? "lora delta requires bf16" : "block-scaled moe wgemm unsupported",
-                !force_bf16);
+    if (!c.is_measuring()) {
+        if (is_block_scaled_moe_fmt(fmt) && tokens >= mma_min_tokens) {
+            const bool hit_120a = (kind == PrefillGemmKind::nvfp4 ||
+                                   kind == PrefillGemmKind::mxfp4_120a ||
+                                   kind == PrefillGemmKind::mxfp8_120a);
+            if (hit_120a) {
+                perf::state().moe_mma.hit(true);
+            } else if (policy.block_scaled_mma) {
+                perf::state().moe_mma.hit(
+                    false,
+                    force_bf16 ? "lora delta requires bf16"
+                               : "block-scaled moe wgemm unsupported",
+                    !force_bf16);
+            }
+        }
+        if (kind == PrefillGemmKind::bf16 && fmt != weights::ExpertFormat::bf16 && !force_bf16) {
+            perf::state().note("moe_prefill_bf16_fallback",
+                               "nn::MoE quantized prefill fell back to bf16 dequant");
         }
     }
 

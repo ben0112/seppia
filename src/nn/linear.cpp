@@ -143,10 +143,8 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(w, step)) {
         return LinearPath::native_wide;
     }
-    if (!facts.has_fp8 && kernels::dense::supports_q8_tc_gemm(w, step, facts)) {
-        return LinearPath::q8_tc;
-    }
     if (can_prefill_fp8_dequant(w, step, facts)) return LinearPath::fp8_dequant;
+    if (kernels::dense::supports_q8_tc_gemm(w, step, facts)) return LinearPath::q8_tc;
     if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w)) return LinearPath::w8a8;
     if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(w, step)) {
         return LinearPath::small_gemm_q8;
@@ -158,11 +156,17 @@ bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
                                     const gpu::Facts& facts) noexcept {
     if (w.format == weights::DenseFormat::bf16) return false;
     const bool is_block_scaled_fmt =
-        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp8 ||
+        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp4 ||
+        w.format == weights::DenseFormat::mxfp8 ||
         w.format == weights::DenseFormat::mxfp8_block32 ||
         w.format == weights::DenseFormat::fp8_block;
+    const bool expect_prefill_fast =
+        (facts.has_fp8 && step >= 64 && w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0 &&
+         (w.format == weights::DenseFormat::fp8 || supports_row_dequant_8bit_format(w))) ||
+        (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w));
     return step <= kernels::dense::k_max_decode_m ||
-           (facts.has_block_scaled_mma && is_block_scaled_fmt) || w.row_map != nullptr;
+           (facts.has_block_scaled_mma && is_block_scaled_fmt) || expect_prefill_fast ||
+           w.row_map != nullptr;
 }
 
 void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, int n,
