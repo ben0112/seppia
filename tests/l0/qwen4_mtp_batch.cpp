@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -572,6 +573,307 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
+float max_abs_diff_f32(std::span<const float> a, std::span<const float> b) {
+    SEPPIA_TEST_EQ(a.size(), b.size());
+    float best = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        best = std::max(best, std::fabs(a[i] - b[i]));
+    }
+    return best;
+}
+
+void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::path& gguf_path,
+                                 const ModelConfig& m) {
+    models::RuntimeConfig cfg = make_runtime_cfg(gguf_path, ctx, m, false);
+    cfg.max_ctx_tokens = 1024;
+    cfg.cap_ctx_tokens = 1024;
+    q4::Qwen4Runtime rt(cfg, edit::Plan{});
+    rt.init_batch_pool(models::PoolConfig{
+        .max_slots = 4,
+        .reserved_kv_pages = 64,
+        .initial_kv_pages = 64,
+        .checkpoint_slots = 4,
+    });
+
+    auto make_tokens = [&](int count, int seed_off) {
+        std::vector<int32_t> toks(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            toks[static_cast<std::size_t>(i)] = 1 + ((seed_off * 41 + i * 29) % (m.vocab_size - 1));
+        }
+        return toks;
+    };
+
+    const std::vector<int32_t> pages_s0 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const std::vector<int32_t> pages_s1 = {16, 17, 18, 19, 20, 21, 22, 23,
+                                           24, 25, 26, 27, 28, 29, 30, 31};
+    const std::vector<int32_t> pages_cp = {32, 33, 34, 35, 36, 37, 38, 39,
+                                           40, 41, 42, 43, 44, 45, 46, 47};
+
+    const std::vector<int32_t> p256_all = make_tokens(120, 1);
+    const std::vector<int32_t> pwide_all = make_tokens(240, 7);
+    const PromptImage img_256{.token_pos = 10, .height_px = 256, .width_px = 256, .rgb = {}};
+    const PromptImage img_wide{.token_pos = 10, .height_px = 40, .width_px = 3000, .rgb = {}};
+
+    auto prefill_with_delta = [&](int slot_id, std::span<const int32_t> pages,
+                                  std::span<const int32_t> all_toks, int split_pos, int prefix_len,
+                                  const PromptImage* img) {
+        rt.reset_slot(slot_id);
+        const auto p0 = rt.prefill(models::PrefillRequest{
+            .tokens = all_toks.subspan(0, static_cast<std::size_t>(split_pos)),
+            .images = {},
+            .start_pos = 0,
+            .slot_id = slot_id,
+            .page_ids = pages,
+            .total_seq_tokens = split_pos,
+            .wants_logits = false,
+        });
+        SEPPIA_TEST_EQ(p0.processed_tokens, split_pos);
+        const std::span<const PromptImage> img_span =
+            img != nullptr ? std::span<const PromptImage>(img, 1) : std::span<const PromptImage>{};
+        const auto p1 = rt.prefill(models::PrefillRequest{
+            .tokens = all_toks.subspan(static_cast<std::size_t>(split_pos),
+                                       static_cast<std::size_t>(prefix_len - split_pos)),
+            .images = img_span,
+            .start_pos = split_pos,
+            .slot_id = slot_id,
+            .page_ids = pages,
+            .total_seq_tokens = prefix_len,
+            .wants_logits = false,
+        });
+        SEPPIA_TEST_EQ(p1.processed_tokens, prefix_len - split_pos);
+    };
+
+    auto greedy_sampling = []() {
+        models::SlotSampling s{};
+        s.params.temperature = 0.0f;
+        s.logprobs_top_k = 4;
+        s.want_logprobs = true;
+        return s;
+    };
+
+    prefill_with_delta(0, pages_s0, p256_all, 74, 96, &img_256);
+    rt.copy_slot(models::SlotRef{0, models::SlotKind::checkpoint},
+                 models::SlotRef{0, models::SlotKind::active});
+    rt.copy_kv_pages(std::span<const int32_t>(pages_cp).subspan(0, 6),
+                     std::span<const int32_t>(pages_s0).subspan(0, 6));
+
+    const auto tail_ref = rt.prefill(models::PrefillRequest{
+        .tokens = std::span<const int32_t>(p256_all).subspan(96, 6),
+        .images = {},
+        .start_pos = 96,
+        .slot_id = 0,
+        .page_ids = pages_s0,
+        .total_seq_tokens = 102,
+        .wants_logits = true,
+    });
+    SEPPIA_TEST_CHECK(tail_ref.last_logits_dev != nullptr);
+    std::vector<float> logits_256_ref(static_cast<std::size_t>(m.vocab_size));
+    rt.copy_logits_to_host(tail_ref.last_logits_dev, logits_256_ref);
+
+    std::array<int32_t, 2> ref_256_toks{};
+    std::array<float, 2> ref_256_lps{};
+    int32_t cur_tok = p256_all[102];
+    for (int step = 0; step < 2; ++step) {
+        const kernels::SlotInput si{.slot_id = 0, .token_id = cur_tok, .seq_tokens = 102 + step};
+        const models::SlotSampling ss = greedy_sampling();
+        const models::BatchResult br = rt.step_batch(models::BatchRequest{
+            .bucket_slots = 1,
+            .active_slots = 1,
+            .total_rows = 1,
+            .slots = std::span<const kernels::SlotInput>(&si, 1),
+            .sampling = std::span<const models::SlotSampling>(&ss, 1),
+        });
+        SEPPIA_TEST_EQ(br.sampled_tokens.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(br.logprobs.size(), std::size_t{1});
+        ref_256_toks[static_cast<std::size_t>(step)] = br.sampled_tokens[0];
+        ref_256_lps[static_cast<std::size_t>(step)] = br.logprobs[0].logprob;
+        cur_tok = br.sampled_tokens[0];
+    }
+
+    prefill_with_delta(0, pages_s0, p256_all, 74, 96, nullptr);
+    const auto tail_zero = rt.prefill(models::PrefillRequest{
+        .tokens = std::span<const int32_t>(p256_all).subspan(96, 6),
+        .images = {},
+        .start_pos = 96,
+        .slot_id = 0,
+        .page_ids = pages_s0,
+        .total_seq_tokens = 102,
+        .wants_logits = true,
+    });
+    std::vector<float> logits_256_zero(static_cast<std::size_t>(m.vocab_size));
+    rt.copy_logits_to_host(tail_zero.last_logits_dev, logits_256_zero);
+    SEPPIA_TEST_CHECK(max_abs_diff_f32(logits_256_ref, logits_256_zero) > 1e-2f);
+
+    prefill_with_delta(0, pages_s0, pwide_all, 198, 208, &img_wide);
+    const auto wide_tail_ref = rt.prefill(models::PrefillRequest{
+        .tokens = std::span<const int32_t>(pwide_all).subspan(208, 6),
+        .images = {},
+        .start_pos = 208,
+        .slot_id = 0,
+        .page_ids = pages_s0,
+        .total_seq_tokens = 214,
+        .wants_logits = true,
+    });
+    SEPPIA_TEST_CHECK(wide_tail_ref.last_logits_dev != nullptr);
+    std::array<int32_t, 2> ref_wide_toks{};
+    std::array<float, 2> ref_wide_lps{};
+    cur_tok = pwide_all[214];
+    for (int step = 0; step < 2; ++step) {
+        const kernels::SlotInput si{.slot_id = 0, .token_id = cur_tok, .seq_tokens = 214 + step};
+        const models::SlotSampling ss = greedy_sampling();
+        const models::BatchResult br = rt.step_batch(models::BatchRequest{
+            .bucket_slots = 1,
+            .active_slots = 1,
+            .total_rows = 1,
+            .slots = std::span<const kernels::SlotInput>(&si, 1),
+            .sampling = std::span<const models::SlotSampling>(&ss, 1),
+        });
+        ref_wide_toks[static_cast<std::size_t>(step)] = br.sampled_tokens[0];
+        ref_wide_lps[static_cast<std::size_t>(step)] = br.logprobs[0].logprob;
+        cur_tok = br.sampled_tokens[0];
+    }
+
+    rt.copy_slot(models::SlotRef{0, models::SlotKind::active},
+                 models::SlotRef{0, models::SlotKind::checkpoint});
+    rt.copy_kv_pages(std::span<const int32_t>(pages_s0).subspan(0, 6),
+                     std::span<const int32_t>(pages_cp).subspan(0, 6));
+    const auto tail_restored = rt.prefill(models::PrefillRequest{
+        .tokens = std::span<const int32_t>(p256_all).subspan(96, 6),
+        .images = {},
+        .start_pos = 96,
+        .slot_id = 0,
+        .page_ids = pages_s0,
+        .total_seq_tokens = 102,
+        .wants_logits = true,
+    });
+    std::vector<float> logits_256_restored(static_cast<std::size_t>(m.vocab_size));
+    rt.copy_logits_to_host(tail_restored.last_logits_dev, logits_256_restored);
+    SEPPIA_TEST_CHECK(max_abs_diff_f32(logits_256_ref, logits_256_restored) == 0.0f);
+
+    cur_tok = p256_all[102];
+    for (int step = 0; step < 2; ++step) {
+        const kernels::SlotInput si{.slot_id = 0, .token_id = cur_tok, .seq_tokens = 102 + step};
+        const models::SlotSampling ss = greedy_sampling();
+        const models::BatchResult br = rt.step_batch(models::BatchRequest{
+            .bucket_slots = 1,
+            .active_slots = 1,
+            .total_rows = 1,
+            .slots = std::span<const kernels::SlotInput>(&si, 1),
+            .sampling = std::span<const models::SlotSampling>(&ss, 1),
+        });
+        SEPPIA_TEST_EQ(br.sampled_tokens[0], ref_256_toks[static_cast<std::size_t>(step)]);
+        SEPPIA_TEST_CHECK(std::fabs(br.logprobs[0].logprob -
+                                    ref_256_lps[static_cast<std::size_t>(step)]) == 0.0f);
+        cur_tok = br.sampled_tokens[0];
+    }
+
+    rt.copy_slot(models::SlotRef{0, models::SlotKind::active},
+                 models::SlotRef{0, models::SlotKind::checkpoint});
+    rt.copy_kv_pages(std::span<const int32_t>(pages_s0).subspan(0, 6),
+                     std::span<const int32_t>(pages_cp).subspan(0, 6));
+    (void)rt.prefill(models::PrefillRequest{
+        .tokens = std::span<const int32_t>(p256_all).subspan(96, 6),
+        .images = {},
+        .start_pos = 96,
+        .slot_id = 0,
+        .page_ids = pages_s0,
+        .total_seq_tokens = 102,
+        .wants_logits = false,
+    });
+    prefill_with_delta(1, pages_s1, pwide_all, 198, 208, &img_wide);
+    (void)rt.prefill(models::PrefillRequest{
+        .tokens = std::span<const int32_t>(pwide_all).subspan(208, 6),
+        .images = {},
+        .start_pos = 208,
+        .slot_id = 1,
+        .page_ids = pages_s1,
+        .total_seq_tokens = 214,
+        .wants_logits = false,
+    });
+    int32_t tok0 = p256_all[102];
+    int32_t tok1 = pwide_all[214];
+    for (int step = 0; step < 2; ++step) {
+        const std::array<kernels::SlotInput, 2> slots{{
+            {.slot_id = 0, .token_id = tok0, .seq_tokens = 102 + step, .offset_rows = 0},
+            {.slot_id = 1, .token_id = tok1, .seq_tokens = 214 + step, .offset_rows = 1},
+        }};
+        const std::array<models::SlotSampling, 2> samps{{greedy_sampling(), greedy_sampling()}};
+        const models::BatchResult br = rt.step_batch(models::BatchRequest{
+            .bucket_slots = 2,
+            .active_slots = 2,
+            .total_rows = 2,
+            .slots = slots,
+            .sampling = samps,
+        });
+        SEPPIA_TEST_EQ(br.sampled_tokens.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(br.sampled_tokens[0], ref_256_toks[static_cast<std::size_t>(step)]);
+        SEPPIA_TEST_EQ(br.sampled_tokens[1], ref_wide_toks[static_cast<std::size_t>(step)]);
+        SEPPIA_TEST_CHECK(std::fabs(br.logprobs[0].logprob -
+                                    ref_256_lps[static_cast<std::size_t>(step)]) < 0.05f);
+        SEPPIA_TEST_CHECK(std::fabs(br.logprobs[1].logprob -
+                                    ref_wide_lps[static_cast<std::size_t>(step)]) < 0.05f);
+        tok0 = br.sampled_tokens[0];
+        tok1 = br.sampled_tokens[1];
+    }
+
+    prefill_with_delta(0, pages_s0, p256_all, 74, 96, &img_256);
+    const auto solo_pack0 = rt.prefill(models::PrefillRequest{
+        .tokens = std::span<const int32_t>(p256_all).subspan(96, 20),
+        .images = {},
+        .start_pos = 96,
+        .slot_id = 0,
+        .page_ids = pages_s0,
+        .total_seq_tokens = 116,
+        .wants_logits = true,
+    });
+    std::vector<float> logits_pack0_ref(static_cast<std::size_t>(m.vocab_size));
+    rt.copy_logits_to_host(solo_pack0.last_logits_dev, logits_pack0_ref);
+
+    prefill_with_delta(1, pages_s1, pwide_all, 198, 208, &img_wide);
+    const auto solo_pack1 = rt.prefill(models::PrefillRequest{
+        .tokens = std::span<const int32_t>(pwide_all).subspan(208, 20),
+        .images = {},
+        .start_pos = 208,
+        .slot_id = 1,
+        .page_ids = pages_s1,
+        .total_seq_tokens = 228,
+        .wants_logits = true,
+    });
+    std::vector<float> logits_pack1_ref(static_cast<std::size_t>(m.vocab_size));
+    rt.copy_logits_to_host(solo_pack1.last_logits_dev, logits_pack1_ref);
+
+    prefill_with_delta(0, pages_s0, p256_all, 74, 96, &img_256);
+    prefill_with_delta(1, pages_s1, pwide_all, 198, 208, &img_wide);
+    const std::array<models::PrefillRequest, 2> packed_reqs{{
+        {
+            .tokens = std::span<const int32_t>(p256_all).subspan(96, 20),
+            .images = {},
+            .start_pos = 96,
+            .slot_id = 0,
+            .page_ids = pages_s0,
+            .total_seq_tokens = 116,
+            .wants_logits = true,
+        },
+        {
+            .tokens = std::span<const int32_t>(pwide_all).subspan(208, 20),
+            .images = {},
+            .start_pos = 208,
+            .slot_id = 1,
+            .page_ids = pages_s1,
+            .total_seq_tokens = 228,
+            .wants_logits = true,
+        },
+    }};
+    const std::vector<models::PrefillResult> packed_res = rt.prefill_batch(packed_reqs);
+    SEPPIA_TEST_EQ(packed_res.size(), std::size_t{2});
+    std::vector<float> logits_pack0_got(static_cast<std::size_t>(m.vocab_size));
+    std::vector<float> logits_pack1_got(static_cast<std::size_t>(m.vocab_size));
+    rt.copy_logits_to_host(packed_res[0].last_logits_dev, logits_pack0_got);
+    rt.copy_logits_to_host(packed_res[1].last_logits_dev, logits_pack1_got);
+    SEPPIA_TEST_CHECK(max_abs_diff_f32(logits_pack0_ref, logits_pack0_got) < 5e-2f);
+    SEPPIA_TEST_CHECK(max_abs_diff_f32(logits_pack1_ref, logits_pack1_got) < 5e-2f);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -580,16 +882,23 @@ int main(int argc, char** argv) {
     return seppia::test::run("qwen4_mtp_batch", [&] {
         GpuContext ctx;
         const ModelConfig m = make_tiny_qwen4_config();
+        ModelConfig m_vis = m;
+        m_vis.indexer_head_dim = 128;
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         TempFileGuard tmp{std::filesystem::temp_directory_path() /
                           ("seppia_tiny_qwen4_mtp_" + std::to_string(stamp) + ".gguf")};
+        TempFileGuard tmp_vis{std::filesystem::temp_directory_path() /
+                              ("seppia_tiny_qwen4_vis_" + std::to_string(stamp) + ".gguf")};
         write_tiny_qwen4_mtp_gguf(tmp.path, m);
+        write_tiny_qwen4_mtp_gguf(tmp_vis.path, m_vis);
 
         run_mtp_batch_tests(ctx, tmp.path, m, true);
+        run_vision_rope_delta_tests(ctx, tmp_vis.path, m_vis);
         CUDA_CHECK(cudaDeviceSynchronize());
 
         VramScope vram;
         run_mtp_batch_tests(ctx, tmp.path, m, fast);
+        run_vision_rope_delta_tests(ctx, tmp_vis.path, m_vis);
         vram.check_clean("qwen4_mtp_batch");
         std::printf("PASS qwen4_mtp_batch (fast=%d, VramScope clean)\n", int(fast));
     });
