@@ -825,9 +825,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
     auto sh_g = c.alloc<__nv_bfloat16>(tokens, sh_inter);
     auto sh_u = c.alloc<__nv_bfloat16>(tokens, sh_inter);
 
-    auto run_shared = [&](bool skip_gate_logit) {
+    auto run_shared = [&](nn::Ctx& sc, bool skip_gate_logit) {
         if (!skip_gate_logit) {
-            run_dense_proj(c, x, mw.shared_gate_inp, shared_gate_logit, false);
+            run_dense_proj(sc, x, mw.shared_gate_inp, shared_gate_logit, false);
         }
         const bool fused_mx_swiglu =
             kernels::dense::supports_mx_mma_pair(mw.shared_gate, mw.shared_up, tokens, cfg_.facts,
@@ -836,36 +836,36 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             !fused_mx_swiglu && kernels::dense::supports_fp8_a16(mw.shared_gate, tokens) &&
             kernels::dense::supports_fp8_a16(mw.shared_up, tokens);
         if (fused_mx_swiglu) {
-            auto sw_sc = c.scope();
+            auto sw_sc = sc.scope();
             const std::size_t ws_b = kernels::dense::mx_mma_scratch_bytes(
                 mw.shared_gate.rows, mw.shared_gate.cols, tokens, cfg_.facts, true);
-            auto ws = ws_b > 0 ? c.alloc_ws(ws_b) : nn::Workspace{};
-            if (!c.is_measuring()) {
+            auto ws = ws_b > 0 ? sc.alloc_ws(ws_b) : nn::Workspace{};
+            if (!sc.is_measuring()) {
                 const kernels::dense::MxMmaWorkspace mws{ws.data, ws.bytes};
                 kernels::dense::mx_mma_gate_up_bf16(x.data, tokens, mw.shared_gate, mw.shared_up,
                                                     sh_g.data, cfg_.facts,
-                                                    cfg_.profile.precision.paths, c.stream, mws);
+                                                    cfg_.profile.precision.paths, sc.stream, mws);
             }
         } else if (fused_fp8_swiglu) {
-            auto sw_sc = c.scope();
+            auto sw_sc = sc.scope();
             const std::size_t ws_b = kernels::dense::fp8_a16_scratch_bytes(
                 mw.shared_gate.rows, mw.shared_gate.cols, tokens, cfg_.facts, true);
-            auto ws = ws_b > 0 ? c.alloc_ws(ws_b) : nn::Workspace{};
-            if (!c.is_measuring()) {
+            auto ws = ws_b > 0 ? sc.alloc_ws(ws_b) : nn::Workspace{};
+            if (!sc.is_measuring()) {
                 const kernels::dense::Fp8A16Workspace fws{ws.data, ws.bytes};
                 kernels::dense::fp8_a16_swiglu_bf16(x.data, tokens, mw.shared_gate, mw.shared_up,
                                                     sh_g.data, sh_inter, fws, cfg_.facts,
-                                                    cfg_.profile.precision.paths, c.stream);
+                                                    cfg_.profile.precision.paths, sc.stream);
             }
         } else {
-            run_dense_proj(c, x, mw.shared_gate, sh_g, false);
-            run_dense_proj(c, x, mw.shared_up, sh_u, false);
-            if (!c.is_measuring()) {
+            run_dense_proj(sc, x, mw.shared_gate, sh_g, false);
+            run_dense_proj(sc, x, mw.shared_up, sh_u, false);
+            if (!sc.is_measuring()) {
                 kernels::norm::swiglu_split(sh_g.data, sh_u.data, sh_g.data,
-                                            static_cast<std::size_t>(tokens) * sh_inter, c.stream);
+                                            static_cast<std::size_t>(tokens) * sh_inter, sc.stream);
             }
         }
-        run_dense_proj(c, sh_g, mw.shared_down, shared_out, false);
+        run_dense_proj(sc, sh_g, mw.shared_down, shared_out, false);
     };
 
     const bool use_spill_moe = (weights_->spill_moe != nullptr && mw.spill_index >= 0);
@@ -895,8 +895,18 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         const nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts,
                           &cfg_.profile.precision.paths, shape};
 
+        const bool piggyback_gate = (mw.shared_gate_inp.format == weights::DenseFormat::bf16 &&
+                                     mw.shared_gate_inp.data != nullptr);
+        const bool fork_shared = static_cast<bool>(state_->aux_stream);
+        nn::Workspace shared_ws{};
+        if (fork_shared) {
+            nn::Ctx sh_m = nn::Ctx::measure();
+            run_shared(sh_m, piggyback_gate);
+            shared_ws = c.alloc_ws(std::max<std::size_t>(sh_m.peak_bytes, 256));
+        }
+
         if (c.is_measuring()) {
-            run_shared(false);
+            if (!fork_shared) run_shared(c, piggyback_gate);
             if (!can_s8tc && !can_nvfp4) {
                 auto dec_sc = c.scope();
                 moe.decode_chunked(c, x, nullptr, nullptr, nullptr, mws);
@@ -912,17 +922,14 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             return;
         }
 
-        const bool piggyback_gate = (mw.shared_gate_inp.format == weights::DenseFormat::bf16 &&
-                                     mw.shared_gate_inp.data != nullptr);
         Stream main_stream = c.stream;
-        const bool fork_shared = static_cast<bool>(state_->aux_stream);
         auto launch_forked_shared = [&]() {
             state_->fork_event.record(main_stream);
             state_->fork_event.wait(state_->aux_stream.get());
-            c.stream = state_->aux_stream.get();
-            run_shared(piggyback_gate);
+            nn::Ctx aux_ctx =
+                nn::Ctx::over(shared_ws.data, shared_ws.bytes, state_->aux_stream.get());
+            run_shared(aux_ctx, piggyback_gate);
             state_->join_event.record(state_->aux_stream.get());
-            c.stream = main_stream;
         };
         if (fork_shared && !use_spill_moe) {
             launch_forked_shared();
@@ -977,7 +984,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws);
             if (use_spill_moe) {
                 if (!fork_shared) {
-                    run_shared(piggyback_gate);
+                    run_shared(c, piggyback_gate);
                     shared_ran = true;
                 }
                 const auto [next_ptr, next_bytes] = next_layer_dense_prefetch(*weights_, mw);
@@ -990,7 +997,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         if (fork_shared) {
             state_->join_event.wait(main_stream);
         } else if (!shared_ran) {
-            run_shared(piggyback_gate);
+            run_shared(c, piggyback_gate);
         }
 
         const auto next_q8 = q8_scratch_if(want_next_q8 && next_norm_w != nullptr &&
@@ -1009,7 +1016,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         return;
     }
 
-    run_shared(false);
+    run_shared(c, false);
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
     const nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths,
                       shape};

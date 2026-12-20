@@ -149,6 +149,7 @@ moe_up_m1_fp8_block_kernel(const uint16_t* __restrict__ x, const int32_t* __rest
     const int e = pdl_load_dep_i32(idx + exp_slot);
     if (e < 0) {
         if (lane == 0) out[static_cast<std::size_t>(exp_slot) * kI + col] = 0;
+        pdl_trigger();
         return;
     }
     const std::size_t g_row = k_split ? (static_cast<std::size_t>(e) * (2 * kI) + col)

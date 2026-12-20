@@ -318,7 +318,8 @@ void validate_down_args(const uint16_t* act_bf16, int m, const int32_t* idx, con
     down_ex.w13_format = fmt;
     down_ex.w13_layout = ExpertLayout::row_major;
     down_ex.w2_layout = ExpertLayout::row_major;
-    const int max_m = decode_chunk_limit(down_ex, shape, conv_w != nullptr, false, false, false);
+    const int max_m = std::max(
+        k_max_m, decode_chunk_limit(down_ex, shape, conv_w != nullptr, false, false, false));
     SEPPIA_CHECK(m >= 1 && m <= max_m, "moe::down: m out of range");
     SEPPIA_CHECK(act_bf16 != nullptr && idx != nullptr && wts != nullptr &&
                      expert.w2 != nullptr && out_f32 != nullptr,

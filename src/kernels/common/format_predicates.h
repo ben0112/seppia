@@ -8,7 +8,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 namespace seppia::kernels {
 
@@ -152,55 +151,37 @@ constexpr bool supports_exl3_v2_decode_shape(const weights::Expert& expert,
     return shape.experts >= 1 && shape.experts <= k_exl3_v2_max_experts;
 }
 
-struct DecodeLimits {
-    int max_rows = k_max_decode_m;
-    int max_slots = k_max_decode_m * 8;
-};
-static_assert(std::is_trivially_copyable_v<DecodeLimits>);
-static_assert(!std::is_polymorphic_v<DecodeLimits>);
-
-constexpr DecodeLimits decode_limits(const weights::Expert& experts, const MoeShape& shape,
-                                     bool has_conv = false, bool has_tree_mask = false,
-                                     bool has_lora_up = false,
-                                     bool has_lora_down = false) noexcept {
-    const int k = shape.top_k > 0 ? shape.top_k : 1;
-    if (has_conv || has_tree_mask || shape.hidden <= 0 || shape.inter <= 0 ||
-        shape.experts <= 0 || shape.top_k <= 0) {
-        return DecodeLimits{k_max_decode_m, k_max_decode_m * k};
-    }
-    if (!has_lora_down && experts.w13_layout == ExpertLayout::s8tc_16x256 &&
-        experts.w2_layout == ExpertLayout::s8tc_16x256 &&
-        supports_s8tc_decode_shape(experts.w13_format, experts.w2_format, experts.gate_up, 2,
-                                   shape.hidden, shape.inter, shape.experts, shape.top_k,
-                                   shape.act == MoeAct::swiglu)) {
-        const int by_slots = k_s8tc_max_slots / k;
-        const int lim = by_slots < k_s8tc_max_decode_m ? by_slots : k_s8tc_max_decode_m;
-        return DecodeLimits{lim > 1 ? lim : 1, k_s8tc_max_slots};
-    }
-    if (!has_lora_down && supports_nvfp4_bf16tc_decode_shape(experts, shape)) {
-        const int by_slots = k_nvfp4_max_slots / k;
-        const int lim = by_slots < k_nvfp4_max_decode_m ? by_slots : k_nvfp4_max_decode_m;
-        return DecodeLimits{lim > 1 ? lim : 1, k_nvfp4_max_slots};
-    }
-    if (!has_lora_up && !has_lora_down && supports_mxfp4_decode_shape(experts, shape)) {
-        const int by_slots = k_mxfp4_max_slots / k;
-        const int lim = by_slots < k_mxfp4_max_decode_m ? by_slots : k_mxfp4_max_decode_m;
-        return DecodeLimits{lim > 1 ? lim : 1, k_mxfp4_max_slots};
-    }
-    if (!has_lora_up && !has_lora_down && supports_exl3_v2_decode_shape(experts, shape)) {
-        const int by_slots = k_exl3_v2_max_slots / k;
-        const int lim = by_slots < k_exl3_moe_max_m ? by_slots : k_exl3_moe_max_m;
-        return DecodeLimits{lim > 1 ? lim : 1, k_exl3_v2_max_slots};
-    }
-    return DecodeLimits{k_max_decode_m, k_max_decode_m * k};
+constexpr int clamp_decode_rows(int max_rows, int max_slots, int top_k) noexcept {
+    const int by_slots = max_slots / top_k;
+    const int lim = by_slots < max_rows ? by_slots : max_rows;
+    return lim > 1 ? lim : 1;
 }
 
 constexpr int decode_chunk_limit(const weights::Expert& experts, const MoeShape& shape,
                                  bool has_conv = false, bool has_tree_mask = false,
                                  bool has_lora_up = false,
                                  bool has_lora_down = false) noexcept {
-    return decode_limits(experts, shape, has_conv, has_tree_mask, has_lora_up, has_lora_down)
-        .max_rows;
+    if (has_conv || has_tree_mask || shape.hidden <= 0 || shape.inter <= 0 ||
+        shape.experts <= 0 || shape.top_k <= 0) {
+        return k_max_decode_m;
+    }
+    if (!has_lora_down && experts.w13_layout == ExpertLayout::s8tc_16x256 &&
+        experts.w2_layout == ExpertLayout::s8tc_16x256 &&
+        supports_s8tc_decode_shape(experts.w13_format, experts.w2_format, experts.gate_up, 2,
+                                   shape.hidden, shape.inter, shape.experts, shape.top_k,
+                                   shape.act == MoeAct::swiglu)) {
+        return clamp_decode_rows(k_s8tc_max_decode_m, k_s8tc_max_slots, shape.top_k);
+    }
+    if (!has_lora_down && supports_nvfp4_bf16tc_decode_shape(experts, shape)) {
+        return clamp_decode_rows(k_nvfp4_max_decode_m, k_nvfp4_max_slots, shape.top_k);
+    }
+    if (!has_lora_up && !has_lora_down && supports_mxfp4_decode_shape(experts, shape)) {
+        return clamp_decode_rows(k_mxfp4_max_decode_m, k_mxfp4_max_slots, shape.top_k);
+    }
+    if (!has_lora_up && !has_lora_down && supports_exl3_v2_decode_shape(experts, shape)) {
+        return clamp_decode_rows(k_exl3_moe_max_m, k_exl3_v2_max_slots, shape.top_k);
+    }
+    return k_max_decode_m;
 }
 
 }  // namespace moe

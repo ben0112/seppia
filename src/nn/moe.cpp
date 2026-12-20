@@ -532,8 +532,10 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     if (x.rows <= 0) return;
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
-    const int max_decode_rows = kernels::moe::decode_chunk_limit(
-        experts, shape, conv_w != nullptr, tree_mask != nullptr, has_lora_up, has_lora_down);
+    const int max_decode_rows = std::max(
+        kernels::moe::k_max_decode_m,
+        kernels::moe::decode_chunk_limit(experts, shape, conv_w != nullptr, tree_mask != nullptr,
+                                         has_lora_up, has_lora_down));
     if (x.rows > max_decode_rows || x.cols != shape.hidden) {
         throw std::invalid_argument("MoE::decode: shape mismatch");
     }
