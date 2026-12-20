@@ -2426,17 +2426,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const bool spill_staged_prefill =
         use_spill_moe && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
+    const int decode_limit = kernels::moe::decode_chunk_limit(lw.moe.experts, shape);
     const bool can_s8tc =
-        !is_prefill && tokens <= kernels::moe::k_s8tc_max_decode_m &&
-        kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
+        !is_prefill && kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
     const bool can_nvfp4 =
-        !is_prefill && tokens <= kernels::moe::k_nvfp4_max_decode_m &&
-        kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
+        !is_prefill && kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
     const bool use_prefill_moe =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
-            : should_use_prefill_moe(is_prefill, tokens, can_s8tc, can_nvfp4, cache.active(),
+            : should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
                                      cache.live_slots, cache.fetch_scratch_slots, shape.experts,
                                      shape.top_k);
     const bool piggyback_gate =
@@ -2469,7 +2468,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             (cache.is_backed() || use_spill_moe) ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         if (!fused_s8tc && !use_sh9 && (!fused_nvfp4 || fused_nvfp4_combine)) {
-            up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+            if (fused_nvfp4_combine) {
+                up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+            }
             moe_acc = c.alloc<float>(tokens, hidden);
         }
     }
@@ -2553,16 +2554,22 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         auto sh9_ws =
             use_sh9 ? c.alloc_ws(kernels::moe::s8tc_decode_scratch_bytes(tokens, shape, sh_spec.inter()))
                     : nn::Workspace{};
+        const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                          state_->moe_counters, state_->moe_counter_bytes};
+        const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
+                          &cfg_.profile.precision.paths, shape};
         if (c.is_measuring()) {
             if (!use_sh9) run_shared();
+            if (!use_exl3_v2 && !use_sh9 && !fused_s8tc && !fused_nvfp4) {
+                auto dec_sc = c.scope();
+                moe.decode_chunked(c, x, nullptr, nullptr, nullptr, mws);
+            }
             if (cache.is_backed() && weights_->moe_cache.floor_slots < shape.experts &&
                 !moe_cache_fits_decode(true, weights_->moe_cache.floor_slots,
                                        cache.fetch_scratch_slots, shape.experts, tokens,
                                        shape.top_k)) {
                 auto prefill_sc = c.scope();
                 auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-                const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
-                                  &cfg_.profile.precision.paths, shape};
                 moe.prefill(c, x, nullptr, moe_bf16, {}, &cache, RouterScore::softmax);
             }
             return;
@@ -2607,8 +2614,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
         const float* moe_slots_f32 = nullptr;
         const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
-        const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                          state_->moe_counters, state_->moe_counter_bytes};
         const bool fused_nvfp4_hc_write =
             fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
@@ -2650,27 +2655,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream, shape,
                 nullptr);
         } else {
-            auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-            if (use_spill_moe && tokens > kernels::moe::k_max_decode_m) {
-                for (int r0 = 0; r0 < tokens; r0 += kernels::moe::k_max_decode_m) {
-                    const int chunk_m = std::min(kernels::moe::k_max_decode_m, tokens - r0);
-                    const std::size_t p_off =
-                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
-                    kernels::moe::up(x_u16 + static_cast<std::size_t>(r0) * shape.hidden, chunk_m,
-                                     exec_idx + p_off, lw.moe.experts,
-                                     act_u16 + p_off * shape.inter, mpol, c.stream, shape, nullptr,
-                                     &mws);
-                    kernels::moe::down(act_u16 + p_off * shape.inter, chunk_m, exec_idx + p_off,
-                                       top_wts.data + p_off, lw.moe.experts, nullptr, nullptr,
-                                       moe_acc.data + static_cast<std::size_t>(r0) * shape.hidden,
-                                       nullptr, mws, mpol, c.stream, shape);
-                }
-            } else {
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
-                                 shape, nullptr, &mws);
-                kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
-                                   nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
-            }
+            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws);
             if (use_spill_moe) {
                 weights_->spill_moe->record_layer_merge(lw.moe.spill_index, tokens, top_idx.data,
                                                         top_wts.data, moe_acc.data, false, nullptr,

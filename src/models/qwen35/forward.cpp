@@ -872,13 +872,14 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
     const bool spill_staged_prefill =
         use_spill_moe && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
+    const int decode_limit = kernels::moe::decode_chunk_limit(mw.experts, shape);
     const bool can_s8tc = kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
     const bool can_nvfp4 = kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
     const bool use_prefill_path =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
-            : use_prefill_moe_path(is_prefill, tokens, can_s8tc, can_nvfp4, cache.active(),
+            : use_prefill_moe_path(is_prefill, tokens, decode_limit, cache.active(),
                                    weights_->moe_cache.live_slots, cache.fetch_scratch_slots,
                                    shape.experts, shape.top_k);
 
@@ -888,19 +889,24 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         auto slot_idx = (cache.is_backed() || use_spill_moe)
                             ? c.alloc<int32_t>(tokens, shape.top_k)
                             : nn::Tensor<int32_t>{};
-        auto up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         auto moe_acc = c.alloc<float>(tokens, hidden);
+        const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                          state_->moe_counters, state_->moe_counter_bytes};
+        const nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts,
+                          &cfg_.profile.precision.paths, shape};
 
         if (c.is_measuring()) {
             run_shared(false);
+            if (!can_s8tc && !can_nvfp4) {
+                auto dec_sc = c.scope();
+                moe.decode_chunked(c, x, nullptr, nullptr, nullptr, mws);
+            }
             if (cache.is_backed() && weights_->moe_cache.floor_slots < shape.experts &&
                 !fits_moe_decode_cache(true, weights_->moe_cache.floor_slots,
                                        cache.fetch_scratch_slots, shape.experts, tokens,
                                        shape.top_k)) {
                 auto pf_sc = c.scope();
                 auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-                const nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts,
-                                  &cfg_.profile.precision.paths, shape};
                 moe.prefill(c, x, nullptr, moe_bf16, {}, &cache, RouterScore::softmax);
             }
             return;
@@ -958,8 +964,6 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
 
         const int32_t* exec_idx = (use_spill_moe || cache.active()) ? slot_idx.data : top_idx.data;
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
-        const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                          state_->moe_counters, state_->moe_counter_bytes};
         const float* moe_slots_f32 = nullptr;
         bool shared_ran = false;
 
@@ -970,26 +974,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             moe_slots_f32 = kernels::moe::up_down_nvfp4_slots(
                 x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape);
         } else {
-            auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-            if (use_spill_moe && tokens > kernels::moe::k_max_decode_m) {
-                for (int r0 = 0; r0 < tokens; r0 += kernels::moe::k_max_decode_m) {
-                    const int chunk_m = std::min(kernels::moe::k_max_decode_m, tokens - r0);
-                    const std::size_t p_off =
-                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
-                    kernels::moe::up(x_u16 + static_cast<std::size_t>(r0) * shape.hidden, chunk_m,
-                                     exec_idx + p_off, mw.experts, act_u16 + p_off * shape.inter,
-                                     mpol, c.stream, shape, nullptr, &mws);
-                    kernels::moe::down(act_u16 + p_off * shape.inter, chunk_m, exec_idx + p_off,
-                                       top_wts.data + p_off, mw.experts, nullptr, nullptr,
-                                       moe_acc.data + static_cast<std::size_t>(r0) * shape.hidden,
-                                       nullptr, mws, mpol, c.stream, shape);
-                }
-            } else {
-                kernels::moe::up(x_u16, tokens, exec_idx, mw.experts, act_u16, mpol, c.stream, shape,
-                                 nullptr, &mws);
-                kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, mw.experts, nullptr,
-                                   nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
-            }
+            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws);
             if (use_spill_moe) {
                 if (!fork_shared) {
                     run_shared(piggyback_gate);
