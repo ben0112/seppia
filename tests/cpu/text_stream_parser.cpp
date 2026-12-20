@@ -261,7 +261,8 @@ Completion assert_chunk_invariance_oracle(std::span<const std::string_view> spec
         run_and_verify_accumulate_parity(whole_enc.fmt, whole_enc.ids, {}, opts, require_valid_utf8);
 
     for (const SplitMode mode : {SplitMode::fixed_1, SplitMode::fixed_2, SplitMode::fixed_3,
-                                 SplitMode::fixed_7, SplitMode::seeded_random}) {
+                                 SplitMode::fixed_5, SplitMode::fixed_7, SplitMode::fixed_13,
+                                 SplitMode::seeded_random}) {
         const auto split = split_pieces(base_pieces, mode, seed);
         const EncodedStream enc = encode_pieces(specials, k_tmpl, dialect, split);
         const Completion got =
@@ -2161,6 +2162,236 @@ void test_shared_chat_format_and_grammar_16_thread_tsan() {
     SEPPIA_TEST_EQ(failures.load(), 0);
 }
 
+void test_lock1_synthetic_inline_xml_special_tokens_all_schemas() {
+    const auto make_tools_for_schema = [](int schema_kind) -> OJson {
+        if (schema_kind == 3) return OJson();
+        OJson param_type;
+        if (schema_kind == 0) {
+            param_type = OJson{{"type", "string"}};
+        } else if (schema_kind == 1) {
+            param_type = OJson{{"type", "object"}};
+        } else {
+            param_type = OJson{{"type", OJson::array({"string", "integer"})}};
+        }
+        return OJson::array({
+            OJson{{"type", "function"},
+                  {"function",
+                   {{"name", "emit"},
+                    {"parameters",
+                     {{"type", "object"},
+                      {"properties", {{"payload", std::move(param_type)}}}}}}}},
+            OJson{{"type", "function"},
+                  {"function",
+                   {{"name", "bash"},
+                    {"parameters",
+                     {{"type", "object"}, {"properties", {{"cmd", {{"type", "string"}}}}}}}}}},
+        });
+    };
+
+    constexpr std::array<std::string_view, 9> k_hdr_xml_specials = {
+        "<|msg|>", "<|end|>", "<|text|>", "<|think|>", "<|tool|>",
+        "<|eos|>", "[CALL_ID]", "[ARGS]", "<|im_start|>",
+    };
+    constexpr std::array<std::string_view, 10> k_tag_xml_specials = {
+        "<|eos|>", "<|end|>", "<|im_start|>", "<think>", "</think>",
+        "<tool_call>", "</tool_call>", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]",
+    };
+    constexpr std::array<std::string_view, 9> k_rec_xml_specials = {
+        "<|eot|>", "<|eom|>", "<|message|>", "<atem:function_calls>", "</atem:function_calls>",
+        "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]", "<|im_start|>",
+    };
+
+    const ChatDialect d_hdr = make_header_dialect(ToolFraming::inline_xml);
+    ChatDialect d_tag = make_tag_dialect(ToolFraming::inline_xml);
+    d_tag.turn_close = "<|end|>";
+    const ChatDialect d_rec = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+
+    for (int schema_kind = 0; schema_kind < 4; ++schema_kind) {
+        StreamOptions opts;
+        opts.tools = make_tools_for_schema(schema_kind);
+
+        {
+            std::vector<TokenPiece> seq = {
+                {true, "<|msg|>"},
+                {false, "emit"},
+                {true, "<|tool|>"},
+                {false, "<function=emit>\n<parameter=payload>\n"},
+            };
+            if (schema_kind == 1) {
+                seq.push_back({false, R"({"s":"a\\b \"<tool_call> is a tag </tool_call> )"});
+                seq.push_back({true, "<|im_start|>"});
+                seq.push_back({false, R"( \\ end\"","n":1})"});
+            } else {
+                seq.push_back({false, "pre <tool_call> is a tag </tool_call> "});
+                seq.push_back({true, "<|im_start|>"});
+                seq.push_back({false, " post"});
+            }
+            seq.push_back({false, "\n</parameter>\n</function>"});
+            seq.push_back({true, "<|end|>"});
+            seq.push_back({true, "<|eos|>"});
+
+            const Completion c = assert_chunk_invariance_oracle(
+                k_hdr_xml_specials, d_hdr, seq, opts, 0x101u + static_cast<uint32_t>(schema_kind));
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(c.tool_calls[0].name, "emit");
+            SEPPIA_TEST_CHECK(c.tool_calls[0].arguments.find("<|im_start|>") == std::string::npos);
+            const OJson args = OJson::parse(c.tool_calls[0].arguments);
+            if (schema_kind == 1) {
+                SEPPIA_TEST_CHECK(args.at("payload").at("s").get<std::string>().find(
+                                      "<tool_call> is a tag </tool_call>") != std::string::npos);
+            } else {
+                SEPPIA_TEST_EQ(args.at("payload").get<std::string>(),
+                               "pre <tool_call> is a tag </tool_call>  post");
+            }
+
+            for (const std::vector<TokenPiece>& boundary_seq : std::array<std::vector<TokenPiece>, 3>{
+                     std::vector<TokenPiece>{
+                         {true, "<|msg|>"},
+                         {false, "emit"},
+                         {true, "<|tool|>"},
+                         {false, "<function=emit>\n<parameter=payload>\n"},
+                         {false, schema_kind == 1 ? R"({"a":1})" : "cut"},
+                         {true, "<|text|>"},
+                         {false, "Direct channel ok"},
+                         {true, "<|end|>"},
+                         {true, "<|eos|>"},
+                     },
+                     std::vector<TokenPiece>{
+                         {true, "<|msg|>"},
+                         {false, "emit"},
+                         {true, "<|tool|>"},
+                         {false, "<function=emit>\n<parameter=payload>\n"},
+                         {false, schema_kind == 1 ? R"({"a":1})" : "cut"},
+                         {true, "<|msg|>"},
+                         {true, "<|text|>"},
+                         {false, "Turn open ok"},
+                         {true, "<|end|>"},
+                         {true, "<|eos|>"},
+                     },
+                     std::vector<TokenPiece>{
+                         {true, "<|msg|>"},
+                         {false, "emit"},
+                         {true, "<|tool|>"},
+                         {false, "<function=emit>\n<parameter=payload>\n"},
+                         {false, schema_kind == 1 ? R"({"a":1})" : "cut"},
+                         {true, "<|end|>"},
+                         {true, "<|msg|>"},
+                         {true, "<|text|>"},
+                         {false, "Turn close ok"},
+                         {true, "<|end|>"},
+                         {true, "<|eos|>"},
+                     },
+                 }) {
+                const Completion cb = assert_chunk_invariance_oracle(
+                    k_hdr_xml_specials, d_hdr, boundary_seq, opts,
+                    0x150u + static_cast<uint32_t>(schema_kind));
+                SEPPIA_TEST_EQ(cb.tool_calls.size(), std::size_t{1});
+                SEPPIA_TEST_EQ(cb.tool_calls[0].name, "emit");
+                SEPPIA_TEST_CHECK(cb.content.ends_with("ok"));
+            }
+        }
+
+        {
+            const std::vector<TokenPiece> tag_literal = {
+                {true, "<tool_call>"},
+                {false, "<function=emit>\n<parameter=payload>\n"},
+                {false, schema_kind == 1 ? R"({"s":"a\\b )" : "pre "},
+                {true, "<tool_call>"},
+                {false, " is a tag "},
+                {true, "</tool_call>"},
+                {false, " kept "},
+                {true, "<tool_call>"},
+                {false, "<function=   > "},
+                {true, "<think>"},
+                {false, "x"},
+                {true, "</think>"},
+                {true, "<|im_start|>"},
+                {false, schema_kind == 1 ? R"( \\ end"})" : " post"},
+                {false, "\n</parameter>\n</function>\n"},
+                {true, "</tool_call>"},
+                {true, "<|eos|>"},
+            };
+            const Completion c = assert_chunk_invariance_oracle(
+                k_tag_xml_specials, d_tag, tag_literal, opts,
+                0x201u + static_cast<uint32_t>(schema_kind));
+            SEPPIA_TEST_EQ(c.content, "");
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(c.tool_calls[0].name, "emit");
+            SEPPIA_TEST_CHECK(c.tool_calls[0].arguments.find("<|im_start|>") == std::string::npos);
+            const OJson args = OJson::parse(c.tool_calls[0].arguments);
+            const std::string expect_sub =
+                "<tool_call> is a tag </tool_call> kept <tool_call><function=   > <think>x</think>";
+            if (schema_kind == 1) {
+                SEPPIA_TEST_CHECK(args.at("payload").at("s").get<std::string>().find(expect_sub) !=
+                                  std::string::npos);
+            } else {
+                SEPPIA_TEST_EQ(args.at("payload").get<std::string>(),
+                               "pre " + expect_sub + " post");
+            }
+
+            const std::vector<TokenPiece> tag_recover = {
+                {true, "<tool_call>"},
+                {false, "<function=emit>\n<parameter=payload>\n"},
+                {false, schema_kind == 1 ? R"({"a":1})" : "partial"},
+                {true, "<tool_call>"},
+                {false, "<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n"},
+                {true, "</tool_call>"},
+                {true, "<|eos|>"},
+            };
+            const Completion cr = assert_chunk_invariance_oracle(
+                k_tag_xml_specials, d_tag, tag_recover, opts,
+                0x301u + static_cast<uint32_t>(schema_kind));
+            SEPPIA_TEST_EQ(cr.tool_calls.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(cr.tool_calls[0].name, "emit");
+            SEPPIA_TEST_EQ(cr.tool_calls[1].name, "bash");
+            SEPPIA_TEST_EQ(OJson::parse(cr.tool_calls[1].arguments).at("cmd").get<std::string>(),
+                           "ls");
+        }
+
+        {
+            std::string param_open = "<atem:parameter name=\"payload\"";
+            if (schema_kind == 0) param_open += " string=\"true\"";
+            else if (schema_kind == 1) param_open += " string=\"false\"";
+            param_open += ">";
+            std::vector<TokenPiece> rec_seq = {
+                {false, "to=tools"},
+                {true, "<|message|>"},
+                {true, "<atem:function_calls>"},
+                {false, "<atem:invoke name=\"emit\">" + param_open},
+                {false, schema_kind == 1 ? R"({"s":"a\\b )" : "pre "},
+                {true, "<atem:function_calls>"},
+                {false, " is a tag "},
+                {true, "</atem:function_calls>"},
+                {false, " kept "},
+                {true, "<|message|>"},
+                {true, "<|im_start|>"},
+                {false, schema_kind == 1 ? R"( \\ end"})" : " post"},
+                {false, "</atem:parameter></atem:invoke>"},
+                {true, "</atem:function_calls>"},
+                {true, "<|eom|>"},
+                {true, "<|eot|>"},
+            };
+            const Completion c = assert_chunk_invariance_oracle(
+                k_rec_xml_specials, d_rec, rec_seq, opts,
+                0x401u + static_cast<uint32_t>(schema_kind));
+            SEPPIA_TEST_EQ(c.content, "");
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(c.tool_calls[0].name, "emit");
+            SEPPIA_TEST_CHECK(c.tool_calls[0].arguments.find("<|im_start|>") == std::string::npos);
+            const OJson args = OJson::parse(c.tool_calls[0].arguments);
+            const std::string expect_sub =
+                "<atem:function_calls> is a tag </atem:function_calls> kept <|message|>";
+            if (schema_kind == 1) {
+                SEPPIA_TEST_CHECK(args.at("payload").at("s").get<std::string>().find(expect_sub) !=
+                                  std::string::npos);
+            } else {
+                SEPPIA_TEST_EQ(args.at("payload").get<std::string>(),
+                               "pre " + expect_sub + " post");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2174,5 +2405,6 @@ int main() {
         test_tag_tool_incremental_string_streaming();
         test_tag_tool_streaming_adversarial_torture();
         test_shared_chat_format_and_grammar_16_thread_tsan();
+        test_lock1_synthetic_inline_xml_special_tokens_all_schemas();
     });
 }
