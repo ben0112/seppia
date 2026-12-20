@@ -1773,6 +1773,8 @@ void test_write_file_with_literal_tool_and_think_tags() {
 
     const ChatDialect& q4 = models::qwen4::chat_dialect();
     const std::string expected_file = "<think>hello</think>\n<tool_call>x</tool_call>\n";
+    const std::string expected_reversed =
+        "<tool_call>x</tool_call>\n<think>hello</think>\n<tool_call>y</tool_call>\n";
 
     const std::vector<TokenPart> text_tags_seq = {
         {false, "planning with "},
@@ -1807,7 +1809,43 @@ void test_write_file_with_literal_tool_and_think_tags() {
         {true, "<|im_end|>"},
     };
 
-    for (const auto* seq : {&text_tags_seq, &special_tags_seq}) {
+    const std::vector<TokenPart> special_reversed_seq = {
+        {false, "planning with "},
+        {true, "<tool_call>"},
+        {false, " mention"},
+        {true, "</think>"},
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=path>\ntags.txt\n</parameter>\n"
+                "<parameter=content>\n"},
+        {true, "<tool_call>"},
+        {false, "x"},
+        {true, "</tool_call>"},
+        {false, "\n"},
+        {true, "<think>"},
+        {false, "hello"},
+        {true, "</think>"},
+        {false, "\n"},
+        {true, "<tool_call>"},
+        {false, "y"},
+        {true, "</tool_call>"},
+        {false, "\n"},
+        {true, "<|im_start|>"},
+        {false, "\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+
+    struct WriteFileCase {
+        const std::vector<TokenPart>* seq;
+        const std::string* expected_content;
+    };
+    const std::array<WriteFileCase, 3> write_cases = {{
+        {&text_tags_seq, &expected_file},
+        {&special_tags_seq, &expected_file},
+        {&special_reversed_seq, &expected_reversed},
+    }};
+
+    for (const WriteFileCase& wc : write_cases) {
         for (const bool with_schema : {true, false}) {
             StreamOptions opts;
             if (with_schema) opts.tools = tools;
@@ -1817,7 +1855,7 @@ void test_write_file_with_literal_tool_and_think_tags() {
                   ChunkRegime::fixed_13, ChunkRegime::seeded_random}) {
                 const auto enc = make_chunked_encoding(
                     test::k_qwen4_specials, q4.fallback_template, q4,
-                    split_parts(*seq, regime, 404u));
+                    split_parts(*wc.seq, regime, 404u));
                 const std::vector<int32_t> prefill = {*enc.fmt.tokenizer().token_id("<think>")};
                 const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, prefill, opts);
                 const Completion& c = parsed.accumulated;
@@ -1827,7 +1865,7 @@ void test_write_file_with_literal_tool_and_think_tags() {
                 SEPPIA_TEST_EQ(c.tool_calls[0].name, "write_file");
                 const OJson args = OJson::parse(c.tool_calls[0].arguments);
                 SEPPIA_TEST_EQ(args.at("path").get<std::string>(), "tags.txt");
-                SEPPIA_TEST_EQ(args.at("content").get<std::string>(), expected_file);
+                SEPPIA_TEST_EQ(args.at("content").get<std::string>(), *wc.expected_content);
                 SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
 
                 StreamParser step_p = enc.fmt.parser(prefill, opts);
@@ -1870,6 +1908,40 @@ void test_write_file_with_literal_tool_and_think_tags() {
                     SEPPIA_TEST_EQ(*c.finish_reason, with_eos ? "tool_calls" : "length");
                 }
             }
+        }
+    }
+
+    const std::vector<TokenPart> trunc_then_second_tool = {
+        {true, "<tool_call>"},
+        {false, "<function=write_file><parameter=content>trunc"},
+        {true, "</tool_call>"},
+        {false, "\n"},
+        {true, "<tool_call>"},
+        {false, "<function=write_file>\n<parameter=path>\nok.txt\n</parameter>\n"
+                "<parameter=content>\ndone\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+    for (const bool with_schema : {true, false}) {
+        StreamOptions opts;
+        if (with_schema) opts.tools = tools;
+        for (const ChunkRegime regime :
+             {ChunkRegime::whole, ChunkRegime::fixed_2, ChunkRegime::fixed_3,
+              ChunkRegime::seeded_random}) {
+            const auto enc = make_chunked_encoding(
+                test::k_qwen4_specials, q4.fallback_template, q4,
+                split_parts(trunc_then_second_tool, regime, 606u));
+            const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
+            const Completion& c = parsed.accumulated;
+            SEPPIA_TEST_EQ(c.content, "");
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(
+                OJson::parse(c.tool_calls[0].arguments).at("content").get<std::string>(), "trunc");
+            SEPPIA_TEST_EQ(
+                OJson::parse(c.tool_calls[1].arguments).at("path").get<std::string>(), "ok.txt");
+            SEPPIA_TEST_EQ(
+                OJson::parse(c.tool_calls[1].arguments).at("content").get<std::string>(), "done");
+            SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
         }
     }
 }

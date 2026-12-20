@@ -15,8 +15,8 @@ namespace seppia::text::detail {
 
 inline constexpr std::size_t k_max_header_tokens = 1024;
 inline constexpr std::size_t k_max_recipient_header_bytes = 256;
-inline constexpr int k_max_tool_open_probe_tokens = 16;
-inline constexpr std::size_t k_max_tool_open_probe_bytes = 256;
+inline constexpr int k_max_tag_probe_tokens = 16;
+inline constexpr std::size_t k_max_tag_probe_bytes = 256;
 
 struct StreamDriver;
 
@@ -85,10 +85,10 @@ class TagFramer {
     enum class BodyKind : uint8_t { thinking, content, tool };
     enum class ProbeOrigin : uint8_t { thinking, tool_open, tool_close };
 
-    struct ToolOpenProbe {
+    struct TagProbe {
         ProbeOrigin origin = ProbeOrigin::thinking;
         std::string held;
-        std::size_t open_tag_bytes = 0;
+        std::size_t trigger_tag_bytes = 0;
         int probed_tokens = 0;
     };
 
@@ -101,7 +101,7 @@ class TagFramer {
     const FormatData* fmt_ = nullptr;
     BodyKind body_kind_ = BodyKind::content;
     std::string tool_tag_buf_;
-    std::optional<ToolOpenProbe> probe_;
+    std::optional<TagProbe> probe_;
 };
 
 class RecipientFramer {

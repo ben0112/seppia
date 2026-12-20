@@ -194,9 +194,9 @@ void TagFramer::flush_probe(const FrameSink& sink) {
 }
 
 void TagFramer::commit_probe_as_tool(const FrameSink& sink) {
-    const std::string body = probe_->held.substr(probe_->open_tag_bytes);
+    const std::string body = probe_->held.substr(probe_->trigger_tag_bytes);
     const int rollback_tokens =
-        probe_->origin == ProbeOrigin::thinking ? probe_->probed_tokens : 0;
+        probe_->origin == ProbeOrigin::thinking ? (probe_->probed_tokens + 1) : 0;
     probe_.reset();
     if (rollback_tokens > 0) sink.adjust_reasoning_tokens(-rollback_tokens);
     close_body(sink);
@@ -212,7 +212,10 @@ bool TagFramer::probe_token(int32_t token, const FrameSink& sink) {
     if (!probe_.has_value()) return false;
     if (!tag_spec.active() || fmt.tokenizer.is_special(token) || fmt.stop_ids.contains(token) ||
         fmt.content_kind.contains(token)) {
-        if (probe_->origin == ProbeOrigin::tool_close) {
+        const bool closes_tool_body =
+            !tag_spec.active() || fmt.stop_ids.contains(token) ||
+            (fmt.turn_close_id >= 0 && token == fmt.turn_close_id);
+        if (probe_->origin == ProbeOrigin::tool_close && closes_tool_body) {
             probe_.reset();
             close_body(sink);
             return sink.is_stopped();
@@ -224,21 +227,16 @@ bool TagFramer::probe_token(int32_t token, const FrameSink& sink) {
     ++probe_->probed_tokens;
     probe_->held += sink.detok_push(token);
     const std::string_view after =
-        lstrip_unicode(std::string_view(probe_->held).substr(probe_->open_tag_bytes));
+        lstrip_unicode(std::string_view(probe_->held).substr(probe_->trigger_tag_bytes));
+    const bool hit_cap = probe_->probed_tokens >= k_max_tag_probe_tokens ||
+                         probe_->held.size() > k_max_tag_probe_bytes;
     if (probe_->origin == ProbeOrigin::tool_close) {
-        if (!after.empty() || probe_->probed_tokens >= k_max_tool_open_probe_tokens ||
-            probe_->held.size() > k_max_tool_open_probe_bytes) {
-            release_probe(sink);
-        }
+        if (!after.empty() || hit_cap) release_probe(sink);
         return true;
     }
     if (probe_->origin == ProbeOrigin::thinking) {
         if (after.size() < tag_spec.invoke_open.size()) {
-            if (!tag_spec.invoke_open.starts_with(after) ||
-                probe_->probed_tokens > k_max_tool_open_probe_tokens ||
-                probe_->held.size() > k_max_tool_open_probe_bytes) {
-                release_probe(sink);
-            }
+            if (!tag_spec.invoke_open.starts_with(after) || hit_cap) release_probe(sink);
             return true;
         }
         if (!after.starts_with(tag_spec.invoke_open)) {
@@ -254,11 +252,7 @@ bool TagFramer::probe_token(int32_t token, const FrameSink& sink) {
         commit_probe_as_tool(sink);
         return true;
     }
-    if (match == InvokeHeaderMatch::rejected ||
-        probe_->probed_tokens >= k_max_tool_open_probe_tokens ||
-        probe_->held.size() > k_max_tool_open_probe_bytes) {
-        release_probe(sink);
-    }
+    if (match == InvokeHeaderMatch::rejected || hit_cap) release_probe(sink);
     return true;
 }
 
@@ -339,16 +333,16 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
             }
             if (probe_from_thinking) sink.adjust_reasoning_tokens(1);
             std::string decoded = sink.detok_push(token);
-            if (decoded.size() <= k_max_tool_open_probe_bytes) {
+            if (decoded.size() <= k_max_tag_probe_bytes) {
                 const ProbeOrigin origin = probe_from_thinking   ? ProbeOrigin::thinking
                                            : probe_from_tool_open ? ProbeOrigin::tool_open
                                                                   : ProbeOrigin::tool_close;
                 const std::size_t tag_bytes = decoded.size();
-                probe_.emplace(ToolOpenProbe{
+                probe_.emplace(TagProbe{
                     origin,
                     std::move(decoded),
                     tag_bytes,
-                    probe_from_thinking ? 1 : 0,
+                    0,
                 });
                 return;
             }
