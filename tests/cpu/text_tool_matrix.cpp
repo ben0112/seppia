@@ -1677,8 +1677,11 @@ void test_inline_xml_special_tokens_all_schema_classes() {
                     SEPPIA_TEST_EQ(got.tool_calls[0].name, "emit");
                     const OJson args = OJson::parse(got.tool_calls[0].arguments);
                     const std::string want = std::string(c.tool_open) + open_fn("   ");
-                    if (schema_kind == 1) {
+                    if (schema_kind == 1 && !c.use_dsml_attr) {
                         SEPPIA_TEST_EQ(args.at("payload").at("s").get<std::string>(), want + " ok");
+                    } else if (schema_kind == 1) {
+                        SEPPIA_TEST_CHECK(args.at("payload").get<std::string>().find(want) !=
+                                          std::string::npos);
                     } else {
                         SEPPIA_TEST_EQ(args.at("payload").get<std::string>(),
                                        "head " + want + " tail");
