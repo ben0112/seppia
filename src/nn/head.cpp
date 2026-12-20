@@ -11,6 +11,40 @@
 
 namespace seppia::nn {
 
+namespace {
+constexpr int k_head_strip_max_rows = 64;
+}  // namespace
+
+HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& facts,
+                        const gpu::Paths& paths, bool allow_mxfp8_lt) noexcept {
+    if (w.format == weights::DenseFormat::exl3 && kernels::dense::exl3_supports_gemv(w, 1)) {
+        return HeadPath::exl3_gemv;
+    }
+    if (allow_mxfp8_lt && kernels::dense::supports_mxfp8_cublaslt_shape(w, rows, facts)) {
+        return HeadPath::mxfp8_lt;
+    }
+    if (kernels::dense::supports_block_gemm_120a(w, rows, facts, paths)) {
+        return HeadPath::block_gemm_120a;
+    }
+    if (kernels::dense::supports_mx_mma(w, rows, facts, paths)) return HeadPath::mx_mma;
+    if (rows <= kernels::dense::k_max_decode_m && w.cols == kernels::dense::k_head_hidden &&
+        kernels::dense::supports_gemv(w, rows)) {
+        return HeadPath::head_gemv;
+    }
+    if (kernels::dense::supports_fp8_a16(w, rows)) return HeadPath::fp8_a16;
+    if (kernels::dense::supports_gemv(w, rows)) return HeadPath::gemv;
+    if (facts.cc_major >= 8 && rows <= k_head_strip_max_rows &&
+        kernels::dense::supports_small_gemm_q8(
+            w, std::min(rows, kernels::dense::k_small_gemm_max_m))) {
+        return HeadPath::small_gemm_q8_strip;
+    }
+    if (w.format != weights::DenseFormat::bf16 && rows <= k_head_strip_max_rows &&
+        kernels::dense::supports_gemv(w, std::min(rows, kernels::dense::k_max_decode_m))) {
+        return HeadPath::gemv_strip;
+    }
+    return HeadPath::bf16_dequant;
+}
+
 void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits) const {
     if (x.rows != logits.rows || x.cols != in_features() || logits.cols != vocab_size()) {
         throw std::invalid_argument("LmHead::forward: shape mismatch");
@@ -19,17 +53,11 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
 
     const gpu::Facts& f = detail::resolve_facts(facts);
     const gpu::Paths& p = detail::resolve_paths(paths);
+    const bool allow_mxfp8_lt = kernels::dense::supports_mxfp8_cublaslt_shape(w, x.rows, f) &&
+                                kernels::blas::supports_mxfp8_gemm();
+    HeadPath path = pick_head_path(w, x.rows, f, p, allow_mxfp8_lt);
 
-    if (w.format == weights::DenseFormat::exl3 && kernels::dense::exl3_supports_gemv(w, 1)) {
-        auto tmp = c.scope();
-        auto ws = c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(x.rows, w, f.sms));
-        if (c.is_measuring()) return;
-        kernels::dense::exl3_gemv(x.data, x.rows, w, logits.data, nullptr, ws.data, ws.bytes,
-                                  f.sms, c.stream);
-        return;
-    }
-    if (kernels::dense::supports_mxfp8_cublaslt_shape(w, x.rows, f) &&
-        kernels::blas::supports_mxfp8_gemm()) {
+    if (path == HeadPath::mxfp8_lt) {
         auto tmp = c.scope();
         const int m_pad = math::align_up(x.rows, 16);
         auto x_fp8 = c.alloc<uint8_t>(m_pad, in_features());
@@ -47,8 +75,18 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
             return;
         }
         perf::state().note("mxfp8_gemm_fallback", "nn::LmHead mxfp8_gemm unsupported; using bf16");
+        path = pick_head_path(w, x.rows, f, p, false);
     }
-    if (kernels::dense::supports_block_gemm_120a(w, x.rows, f, p)) {
+
+    if (path == HeadPath::exl3_gemv) {
+        auto tmp = c.scope();
+        auto ws = c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(x.rows, w, f.sms));
+        if (c.is_measuring()) return;
+        kernels::dense::exl3_gemv(x.data, x.rows, w, logits.data, nullptr, ws.data, ws.bytes,
+                                  f.sms, c.stream);
+        return;
+    }
+    if (path == HeadPath::block_gemm_120a) {
         auto tmp = c.scope();
         auto y_bf16 = c.alloc<__nv_bfloat16>(x.rows, vocab_size());
         auto ws = c.alloc_ws(kernels::dense::block_gemm_120a_scratch_bytes(w, x.rows));
@@ -58,7 +96,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
         kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
         return;
     }
-    if (kernels::dense::supports_mx_mma(w, x.rows, f, p)) {
+    if (path == HeadPath::mx_mma) {
         auto tmp = c.scope();
         auto y_bf16 = c.alloc<__nv_bfloat16>(x.rows, vocab_size());
         const std::size_t mx_ws_bytes =
@@ -70,13 +108,12 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
         kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
         return;
     }
-    if (x.rows <= kernels::dense::k_max_decode_m && in_features() == kernels::dense::k_head_hidden &&
-        kernels::dense::supports_gemv(w, x.rows)) {
+    if (path == HeadPath::head_gemv) {
         if (c.is_measuring()) return;
         kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);
         return;
     }
-    if (kernels::dense::supports_fp8_a16(w, x.rows)) {
+    if (path == HeadPath::fp8_a16) {
         auto tmp = c.scope();
         const std::size_t ws_bytes =
             kernels::dense::fp8_a16_scratch_bytes(w.rows, w.cols, x.rows, f);
@@ -87,15 +124,12 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                                     f, p, c.stream);
         return;
     }
-    if (kernels::dense::supports_gemv(w, x.rows)) {
+    if (path == HeadPath::gemv) {
         if (c.is_measuring()) return;
         kernels::dense::gemv(x.data, x.rows, in_features(), w, logits.data, f, p, c.stream);
         return;
     }
-    constexpr int k_head_strip_max_rows = 64;
-    if (f.cc_major >= 8 && x.rows <= k_head_strip_max_rows &&
-        kernels::dense::supports_small_gemm_q8(
-            w, std::min(x.rows, kernels::dense::k_small_gemm_max_m))) {
+    if (path == HeadPath::small_gemm_q8_strip) {
         const int strip_rows = std::min(x.rows, kernels::dense::k_small_gemm_max_m);
         auto tmp = c.scope();
         auto y_bf16 = c.alloc<__nv_bfloat16>(strip_rows, vocab_size());
@@ -114,8 +148,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
         }
         return;
     }
-    if (w.format != weights::DenseFormat::bf16 && x.rows <= k_head_strip_max_rows &&
-        kernels::dense::supports_gemv(w, std::min(x.rows, kernels::dense::k_max_decode_m))) {
+    if (path == HeadPath::gemv_strip) {
         if (c.is_measuring()) return;
         const auto cols_u = static_cast<std::size_t>(in_features());
         const auto vocab_u = static_cast<std::size_t>(vocab_size());
