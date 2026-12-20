@@ -83,14 +83,23 @@ struct WeightView {
     int cols = 0;
 };
 
+template <DenseEpilogueKind Kind = DenseEpilogueKind::none>
 struct StoreBf16 {
     static constexpr bool k_pair = false;
     static constexpr bool k_gated_mix = false;
     uint16_t* dst = nullptr;
     int ld = 0;
+    float act_clamp = 0.0f;
 
     __device__ __forceinline__ void store(int row, int token, float v) const {
-        dst[static_cast<std::size_t>(token) * ld + row] = f32_to_bf16_bits(v);
+        const std::size_t off = static_cast<std::size_t>(token) * ld + row;
+        if constexpr (Kind == DenseEpilogueKind::add_residual) {
+            dst[off] = f32_to_bf16_bits(bf16_bits_to_f32(dst[off]) + v);
+        } else if constexpr (Kind == DenseEpilogueKind::squared_relu_tanh) {
+            dst[off] = f32_to_bf16_bits(squared_relu_tanh_act(v, act_clamp));
+        } else {
+            dst[off] = f32_to_bf16_bits(v);
+        }
     }
 };
 

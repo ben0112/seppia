@@ -295,8 +295,8 @@ void test_linear(Rng& rng, const GpuContext& gpu) {
         nn::Ctx mc = nn::Ctx::measure();
         lin.forward(mc, {nullptr, k_m, k_k}, {nullptr, k_m, k_n});
         lin.add_to(mc, {nullptr, k_m, k_k}, {nullptr, k_m, k_n});
-        SEPPIA_TEST_CHECK(mc.total_bytes() < (std::size_t{1} << 20));
-        cuda::Arena scratch(mc.total_bytes());
+        SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{0});
+        cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
         nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
 
         lin.forward(c, {d_x.get(), k_m, k_k}, {d_y.get(), k_m, k_n});
@@ -371,7 +371,7 @@ void test_linear(Rng& rng, const GpuContext& gpu) {
             nn::Ctx mc = nn::Ctx::measure();
             lin.forward(mc, {nullptr, m, k_k}, {nullptr, m, k_n});
             lin.add_to(mc, {nullptr, m, k_k}, {nullptr, m, k_n});
-            cuda::Arena scratch(mc.total_bytes());
+            cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
             nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
 
             lin.forward(c, {d_x.get(), m, k_k}, {d_y.get(), m, k_n});
@@ -413,7 +413,7 @@ void test_linear(Rng& rng, const GpuContext& gpu) {
                 nn::Ctx mc = nn::Ctx::measure();
                 lin_p.forward(mc, {nullptr, m, k_k}, {nullptr, m, k_pad_n});
                 lin_p.add_to(mc, {nullptr, m, k_k}, {nullptr, m, k_pad_n});
-                cuda::Arena scratch(mc.total_bytes());
+                cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
                 nn::Ctx c =
                     nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
 
@@ -998,6 +998,78 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu) {
     SEPPIA_TEST_CHECK(cache.entries.empty());
 }
 
+void test_linear_dense_epilogue(Rng& rng, const GpuContext& gpu) {
+    constexpr int k_m = 4;
+    constexpr int k_rows = 256;
+    constexpr int k_cols = 512;
+    const auto x = rand_bf16(rng, std::size_t(k_m) * k_cols, 1.5);
+    const auto w = rand_bf16(rng, std::size_t(k_rows) * k_cols, 0.25);
+    const auto b = rand_bf16(rng, k_rows, 0.3);
+    const auto h0 = rand_bf16(rng, std::size_t(k_m) * k_rows, 0.8);
+
+    DeviceArray<__nv_bfloat16> d_x(x), d_w(w), d_b(b);
+    nn::Linear lin{};
+    lin.w = {.data = d_w.get(), .rows = k_rows, .cols = k_cols, .format = weights::DenseFormat::bf16};
+    lin.facts = &gpu.facts;
+    lin.paths = &gpu.paths;
+
+    nn::Ctx mc_add = nn::Ctx::measure();
+    lin.add_to(mc_add, {nullptr, k_m, k_cols}, {nullptr, k_m, k_rows});
+    SEPPIA_TEST_EQ(mc_add.total_bytes(), std::size_t{0});
+
+    DeviceArray<__nv_bfloat16> d_plain(std::size_t(k_m) * k_rows);
+    DeviceArray<__nv_bfloat16> d_unfused_sq(std::size_t(k_m) * k_rows);
+    DeviceArray<__nv_bfloat16> d_fused_sq(std::size_t(k_m) * k_rows);
+    DeviceArray<__nv_bfloat16> d_h_fused(h0), d_h_ref(h0);
+
+    cuda::Arena scratch(std::max<std::size_t>(std::size_t(k_m) * k_rows * 4, 4096));
+    {
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+        lin.forward(c, {d_x.get(), k_m, k_cols}, {d_plain.get(), k_m, k_rows});
+        lin.forward(c, {d_x.get(), k_m, k_cols}, {d_unfused_sq.get(), k_m, k_rows});
+        kernels::norm::squared_relu_tanh(d_unfused_sq.get(), std::size_t(k_m) * k_rows, 16.0f,
+                                         c.stream);
+        lin.forward_with_epilogue(
+            c, {d_x.get(), k_m, k_cols}, {d_fused_sq.get(), k_m, k_rows},
+            kernels::dense::DenseEpilogue{kernels::dense::DenseEpilogueKind::squared_relu_tanh,
+                                          16.0f});
+        lin.add_to(c, {d_x.get(), k_m, k_cols}, {d_h_fused.get(), k_m, k_rows});
+        nn::add_inplace(c, {d_h_ref.get(), k_m, k_rows}, {d_plain.get(), k_m, k_rows});
+    }
+    gpu.sync();
+
+    const auto u_sq = d_unfused_sq.download();
+    const auto f_sq = d_fused_sq.download();
+    for (std::size_t i = 0; i < u_sq.size(); ++i) {
+        SEPPIA_TEST_CHECK(std::memcmp(&u_sq[i], &f_sq[i], sizeof(__nv_bfloat16)) == 0);
+    }
+    const auto h_ref = d_h_ref.download();
+    const auto h_got = d_h_fused.download();
+    std::vector<double> h_ref_d(h_ref.size());
+    for (std::size_t i = 0; i < h_ref.size(); ++i) h_ref_d[i] = to_f64(h_ref[i]);
+    SEPPIA_TEST_CHECK(rel_l2(h_got, h_ref_d) < 5e-3);
+
+    lin.bias = d_b.get();
+    DeviceArray<__nv_bfloat16> d_bias_ref(std::size_t(k_m) * k_rows);
+    DeviceArray<__nv_bfloat16> d_bias_got(std::size_t(k_m) * k_rows);
+    {
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+        lin.forward(c, {d_x.get(), k_m, k_cols}, {d_bias_ref.get(), k_m, k_rows});
+        kernels::norm::squared_relu_tanh(d_bias_ref.get(), std::size_t(k_m) * k_rows, 16.0f,
+                                         c.stream);
+        lin.forward_with_epilogue(
+            c, {d_x.get(), k_m, k_cols}, {d_bias_got.get(), k_m, k_rows},
+            kernels::dense::DenseEpilogue{kernels::dense::DenseEpilogueKind::squared_relu_tanh,
+                                          16.0f});
+    }
+    gpu.sync();
+    const auto br = d_bias_ref.download();
+    const auto bg = d_bias_got.download();
+    for (std::size_t i = 0; i < br.size(); ++i) {
+        SEPPIA_TEST_CHECK(std::memcmp(&br[i], &bg[i], sizeof(__nv_bfloat16)) == 0);
+    }
+}
+
 void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
     constexpr int k_n = 64;
     constexpr int k_k = 4608;
@@ -1418,5 +1490,6 @@ int main() {
         test_nemochonk_squared_relu_tanh_and_nongated_moe(rng, gpu);
         test_embedding(rng, gpu);
         test_ctx_and_graph_cache(rng, gpu);
+        test_linear_dense_epilogue(rng, gpu);
     });
 }

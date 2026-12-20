@@ -197,6 +197,7 @@ struct BlockGemmArgs {
     int m = 0;
     int n = 0;
     int k = 0;
+    DenseEpilogue epi = {};
 };
 
 template <int k_bid, int k_tid_a>
@@ -265,11 +266,16 @@ __device__ __forceinline__ void mma_nvfp4_row_x4(float (&row_acc)[4][4], const u
 #endif
 }
 
-template <int k_tm, int k_mt>
+__device__ __forceinline__ uint32_t add_bf16x2_f32(uint32_t a, uint32_t b) {
+    return pack_bf16x2(bf16_lo_to_f32(a) + bf16_lo_to_f32(b),
+                       bf16_hi_to_f32(a) + bf16_hi_to_f32(b));
+}
+
+template <int k_tm, int k_mt, DenseEpilogueKind k_epi>
 __device__ __forceinline__ void store_dense_epilogue(
     unsigned char* smem, const float (&acc)[k_mt][4][4], int m0, int n0, int m_total, int n_total,
     int tid, int warp_m, int warp_n, int lane, const float* row_scales, const float* col_scales,
-    float scalar_scale, uint16_t* out_bf16) {
+    float scalar_scale, float act_clamp, uint16_t* out_bf16) {
     constexpr int k_epi_stride = 136;
     auto* epi = reinterpret_cast<uint16_t*>(smem);
     const int g_id = lane >> 2;
@@ -300,6 +306,12 @@ __device__ __forceinline__ void store_dense_epilogue(
                     c0 *= cs0;
                     c1 *= cs1;
                 }
+                if constexpr (k_epi == DenseEpilogueKind::squared_relu_tanh) {
+                    c0 = squared_relu_tanh_act(c0, act_clamp);
+                    c1 = squared_relu_tanh_act(c1, act_clamp);
+                } else {
+                    (void)act_clamp;
+                }
                 *reinterpret_cast<uint32_t*>(epi + r_loc * k_epi_stride + cl) = pack_bf16x2(c0, c1);
             }
         }
@@ -309,22 +321,35 @@ __device__ __forceinline__ void store_dense_epilogue(
         const int c8 = (tid & 15) * 8;
         for (int r = tid >> 4; r < m_lim; r += 16) {
             const uint4 v = *reinterpret_cast<const uint4*>(epi + r * k_epi_stride + c8);
-            *reinterpret_cast<uint4*>(out_bf16 +
-                                      static_cast<std::size_t>(m0 + r) *
-                                          static_cast<std::size_t>(n_total) +
-                                      n0 + c8) = v;
+            auto* dst = reinterpret_cast<uint4*>(
+                out_bf16 +
+                static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(n_total) + n0 + c8);
+            if constexpr (k_epi == DenseEpilogueKind::add_residual) {
+                const uint4 cur = *dst;
+                *dst = make_uint4(add_bf16x2_f32(cur.x, v.x), add_bf16x2_f32(cur.y, v.y),
+                                  add_bf16x2_f32(cur.z, v.z), add_bf16x2_f32(cur.w, v.w));
+            } else {
+                *dst = v;
+            }
         }
     } else {
         for (int idx = tid; idx < m_lim * n_lim; idx += k_nt) {
             const int r = idx / n_lim;
             const int cl = idx - r * n_lim;
-            out_bf16[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(n_total) + n0 +
-                     cl] = epi[r * k_epi_stride + cl];
+            const std::size_t off =
+                static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(n_total) + n0 + cl;
+            const uint16_t v = epi[r * k_epi_stride + cl];
+            if constexpr (k_epi == DenseEpilogueKind::add_residual) {
+                out_bf16[off] =
+                    f32_to_bf16_bits(bf16_bits_to_f32(out_bf16[off]) + bf16_bits_to_f32(v));
+            } else {
+                out_bf16[off] = v;
+            }
         }
     }
 }
 
-template <DenseFormat k_fmt, int k_tm>
+template <DenseFormat k_fmt, int k_tm, DenseEpilogueKind k_epi>
 __global__ void __launch_bounds__(k_nt, Mxfp8GemmCfg<k_tm>::k_min_blocks)
 block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
     using C = Mxfp8GemmCfg<k_tm>;
@@ -531,11 +556,12 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
 
     const float* col_scales =
         (k_fmt == DenseFormat::fp8) ? static_cast<const float*>(g.w_scales) : nullptr;
-    store_dense_epilogue<k_tm, C::k_mt>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n, lane,
-                                        nullptr, col_scales, 1.0f, g.out_bf16);
+    store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
+                                               lane, nullptr, col_scales, 1.0f, g.epi.act_clamp,
+                                               g.out_bf16);
 }
 
-template <int k_tm>
+template <int k_tm, DenseEpilogueKind k_epi>
 __global__ void __launch_bounds__(k_nt, Nvfp4GemmCfg<k_tm>::k_min_blocks)
 block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     using C = Nvfp4GemmCfg<k_tm>;
@@ -720,25 +746,59 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     cp_async_wait<0>();
     __syncthreads();
 
-    store_dense_epilogue<k_tm, C::k_mt>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n, lane,
-                                        g.a_factors, nullptr, g.global_scale, g.out_bf16);
+    store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
+                                               lane, g.a_factors, nullptr, g.global_scale,
+                                               g.epi.act_clamp, g.out_bf16);
 }
 
-template <DenseFormat k_fmt>
-void launch_mxfp8_gemm(int m, int n, bool use_pdl, cudaStream_t stream, const BlockGemmArgs& g) {
+template <DenseFormat k_fmt, DenseEpilogueKind k_epi>
+void launch_mxfp8_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
+                           const BlockGemmArgs& g) {
     if (m <= 32) {
         constexpr std::size_t k_smem = static_cast<std::size_t>(Mxfp8GemmCfg<32>::k_smem_bytes);
         const dim3 grid(static_cast<unsigned>((n + k_tn - 1) / k_tn),
                         static_cast<unsigned>((m + 31) / 32));
-        set_dynamic_smem_once(block_gemm_mxfp8_120a_kernel<k_fmt, 32>, k_smem);
-        CUDA_CHECK(pdl_launch(block_gemm_mxfp8_120a_kernel<k_fmt, 32>, grid, dim3(k_nt), k_smem,
-                              stream, use_pdl, g));
+        set_dynamic_smem_once(block_gemm_mxfp8_120a_kernel<k_fmt, 32, k_epi>, k_smem);
+        CUDA_CHECK(pdl_launch(block_gemm_mxfp8_120a_kernel<k_fmt, 32, k_epi>, grid, dim3(k_nt),
+                              k_smem, stream, use_pdl, g));
     } else {
         constexpr std::size_t k_smem = static_cast<std::size_t>(Mxfp8GemmCfg<128>::k_smem_bytes);
         const dim3 grid(static_cast<unsigned>((n + k_tn - 1) / k_tn),
                         static_cast<unsigned>((m + 127) / 128));
-        set_dynamic_smem_once(block_gemm_mxfp8_120a_kernel<k_fmt, 128>, k_smem);
-        CUDA_CHECK(pdl_launch(block_gemm_mxfp8_120a_kernel<k_fmt, 128>, grid, dim3(k_nt), k_smem,
+        set_dynamic_smem_once(block_gemm_mxfp8_120a_kernel<k_fmt, 128, k_epi>, k_smem);
+        CUDA_CHECK(pdl_launch(block_gemm_mxfp8_120a_kernel<k_fmt, 128, k_epi>, grid, dim3(k_nt),
+                              k_smem, stream, use_pdl, g));
+    }
+}
+
+template <DenseFormat k_fmt>
+void launch_mxfp8_gemm(int m, int n, bool use_pdl, cudaStream_t stream, const BlockGemmArgs& g) {
+    if (g.epi.kind == DenseEpilogueKind::add_residual) {
+        launch_mxfp8_gemm_epi<k_fmt, DenseEpilogueKind::add_residual>(m, n, use_pdl, stream, g);
+    } else if (g.epi.kind == DenseEpilogueKind::squared_relu_tanh) {
+        launch_mxfp8_gemm_epi<k_fmt, DenseEpilogueKind::squared_relu_tanh>(m, n, use_pdl, stream,
+                                                                           g);
+    } else {
+        launch_mxfp8_gemm_epi<k_fmt, DenseEpilogueKind::none>(m, n, use_pdl, stream, g);
+    }
+}
+
+template <DenseEpilogueKind k_epi>
+void launch_nvfp4_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
+                           const BlockGemmArgs& g) {
+    if (m <= 32) {
+        constexpr std::size_t k_smem = static_cast<std::size_t>(Nvfp4GemmCfg<32>::k_smem_bytes);
+        const dim3 grid(static_cast<unsigned>((n + k_tn - 1) / k_tn),
+                        static_cast<unsigned>((m + 31) / 32));
+        set_dynamic_smem_once(block_gemm_nvfp4_120a_kernel<32, k_epi>, k_smem);
+        CUDA_CHECK(pdl_launch(block_gemm_nvfp4_120a_kernel<32, k_epi>, grid, dim3(k_nt), k_smem,
+                              stream, use_pdl, g));
+    } else {
+        constexpr std::size_t k_smem = static_cast<std::size_t>(Nvfp4GemmCfg<128>::k_smem_bytes);
+        const dim3 grid(static_cast<unsigned>((n + k_tn - 1) / k_tn),
+                        static_cast<unsigned>((m + 127) / 128));
+        set_dynamic_smem_once(block_gemm_nvfp4_120a_kernel<128, k_epi>, k_smem);
+        CUDA_CHECK(pdl_launch(block_gemm_nvfp4_120a_kernel<128, k_epi>, grid, dim3(k_nt), k_smem,
                               stream, use_pdl, g));
     }
 }
@@ -811,7 +871,7 @@ std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexce
 
 void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
                      std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
-                     Stream stream) {
+                     Stream stream, DenseEpilogue epi) {
     SEPPIA_CHECK(x_bf16 != nullptr && out_bf16 != nullptr && ws != nullptr,
                  "dense::block_gemm_120a: null pointer");
     SEPPIA_CHECK(supports_block_gemm_120a(w, m, facts, paths),
@@ -842,22 +902,15 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
                               w.global_scale,
                               m,
                               w.rows,
-                              w.cols};
-        if (m <= 32) {
-            constexpr std::size_t k_smem = static_cast<std::size_t>(Nvfp4GemmCfg<32>::k_smem_bytes);
-            const dim3 grid(static_cast<unsigned>((w.rows + k_tn - 1) / k_tn),
-                            static_cast<unsigned>((m + 31) / 32));
-            set_dynamic_smem_once(block_gemm_nvfp4_120a_kernel<32>, k_smem);
-            CUDA_CHECK(pdl_launch(block_gemm_nvfp4_120a_kernel<32>, grid, dim3(k_nt), k_smem,
-                                  stream, use_pdl, g));
+                              w.cols,
+                              epi};
+        if (epi.kind == DenseEpilogueKind::add_residual) {
+            launch_nvfp4_gemm_epi<DenseEpilogueKind::add_residual>(m, w.rows, use_pdl, stream, g);
+        } else if (epi.kind == DenseEpilogueKind::squared_relu_tanh) {
+            launch_nvfp4_gemm_epi<DenseEpilogueKind::squared_relu_tanh>(m, w.rows, use_pdl, stream,
+                                                                        g);
         } else {
-            constexpr std::size_t k_smem =
-                static_cast<std::size_t>(Nvfp4GemmCfg<128>::k_smem_bytes);
-            const dim3 grid(static_cast<unsigned>((w.rows + k_tn - 1) / k_tn),
-                            static_cast<unsigned>((m + 127) / 128));
-            set_dynamic_smem_once(block_gemm_nvfp4_120a_kernel<128>, k_smem);
-            CUDA_CHECK(pdl_launch(block_gemm_nvfp4_120a_kernel<128>, grid, dim3(k_nt), k_smem,
-                                  stream, use_pdl, g));
+            launch_nvfp4_gemm_epi<DenseEpilogueKind::none>(m, w.rows, use_pdl, stream, g);
         }
         return;
     }
@@ -880,7 +933,8 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
                           1.0f,
                           m,
                           w.rows,
-                          w.cols};
+                          w.cols,
+                          epi};
     switch (w.format) {
         case DenseFormat::mxfp8:
             launch_mxfp8_gemm<DenseFormat::mxfp8>(m, w.rows, use_pdl, stream, g);

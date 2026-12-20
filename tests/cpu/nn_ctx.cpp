@@ -320,7 +320,14 @@ void test_measure_linear_and_mlp() {
         SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{4 * 128 * 2});
         nn::Ctx mc_add = nn::Ctx::measure();
         lin.add_to(mc_add, x, y);
-        SEPPIA_TEST_EQ(mc_add.total_bytes(), std::size_t{4 * 128 * 4});
+        SEPPIA_TEST_EQ(mc_add.total_bytes(), std::size_t{0});
+
+        const __nv_bfloat16 dummy_bias{};
+        lin.bias = &dummy_bias;
+        nn::Ctx mc_add_bias = nn::Ctx::measure();
+        lin.add_to(mc_add_bias, x, y);
+        SEPPIA_TEST_EQ(mc_add_bias.total_bytes(), std::size_t{4 * 128 * 4 + 4 * 128 * 2});
+        lin.bias = nullptr;
     }
 
     {
