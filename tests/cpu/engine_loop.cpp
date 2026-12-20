@@ -4647,6 +4647,22 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         const plan::PoolPlanResult tight = plan::pool(in);
         SEPPIA_TEST_EQ(tight.pool.max_slots, 8);
         SEPPIA_TEST_CHECK(tight.pool.checkpoint_slots >= 1);
+
+        in.target_ctx_tokens = 32768;
+        in.free_vram_bytes = 4700u * k_mib;
+        in.vram_reserve_bytes = 1036u * k_mib;
+        in.requested_max_batch_slots = 0;
+        in.use_multi_slot_spec = false;
+        in.kv_elastic_reclaimable_bytes = 0;
+        in.kv_grow = false;
+        in.kv_initial_mapped_pages = 0;
+        const plan::PoolPlanResult res_no_grow = plan::pool(in);
+
+        in.kv_grow = true;
+        in.kv_initial_mapped_pages = 128;
+        const plan::PoolPlanResult res_grow_floor = plan::pool(in);
+        SEPPIA_TEST_CHECK(res_grow_floor.pool.checkpoint_slots <=
+                          res_no_grow.pool.checkpoint_slots);
     }
 }
 
