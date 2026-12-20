@@ -7,11 +7,16 @@
 #include "seppia/weights.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
+#include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -620,6 +625,399 @@ void test_head_dispatch_matrix() {
     }
 }
 
+struct HitCell {
+    int hits = 0;
+    std::string example{};
+};
+
+const char* linear_path_name(nn::LinearPath p) noexcept {
+    switch (p) {
+        case nn::LinearPath::bf16_row1:       return "bf16_row1";
+        case nn::LinearPath::mxfp8_lt:        return "mxfp8_lt";
+        case nn::LinearPath::block_gemm_120a: return "block_gemm_120a";
+        case nn::LinearPath::mx_mma:          return "mx_mma";
+        case nn::LinearPath::fp8_a16:         return "fp8_a16";
+        case nn::LinearPath::gemv:            return "gemv";
+        case nn::LinearPath::native_fp8:      return "native_fp8";
+        case nn::LinearPath::native_wide:     return "native_wide";
+        case nn::LinearPath::fp8_dequant:     return "fp8_dequant";
+        case nn::LinearPath::q8_tc:           return "q8_tc";
+        case nn::LinearPath::w8a8:            return "w8a8";
+        case nn::LinearPath::small_gemm_q8:   return "small_gemm_q8";
+        case nn::LinearPath::bf16_dequant:    return "bf16_dequant";
+    }
+    return "unknown";
+}
+
+#ifdef SEPPIA_HAS_SM120A
+const char* block_gemm_120a_path_name(kernels::dense::BlockGemm120aPath p) noexcept {
+    switch (p) {
+        case kernels::dense::BlockGemm120aPath::none:          return "none";
+        case kernels::dense::BlockGemm120aPath::nvfp4_tile32:  return "nvfp4_tile32";
+        case kernels::dense::BlockGemm120aPath::nvfp4_tile128: return "nvfp4_tile128";
+        case kernels::dense::BlockGemm120aPath::mxfp8_tile32:  return "mxfp8_tile32";
+        case kernels::dense::BlockGemm120aPath::mxfp8_tile128: return "mxfp8_tile128";
+    }
+    return "unknown";
+}
+#endif
+
+const char* s8tc_path_name(kernels::dense::S8tcPath p) noexcept {
+    switch (p) {
+        case kernels::dense::S8tcPath::none:          return "none";
+        case kernels::dense::S8tcPath::q8_m1_4r:      return "q8_m1_4r";
+        case kernels::dense::S8tcPath::splitk_bt1_m1: return "splitk_bt1_m1";
+        case kernels::dense::S8tcPath::splitk_bt1:    return "splitk_bt1";
+        case kernels::dense::S8tcPath::splitk_bt2:    return "splitk_bt2";
+        case kernels::dense::S8tcPath::splitk_bt3:    return "splitk_bt3";
+        case kernels::dense::S8tcPath::splitk_bt4:    return "splitk_bt4";
+        case kernels::dense::S8tcPath::bt1:           return "bt1";
+        case kernels::dense::S8tcPath::bt2:           return "bt2";
+        case kernels::dense::S8tcPath::bt3:           return "bt3";
+        case kernels::dense::S8tcPath::bt4:           return "bt4";
+    }
+    return "unknown";
+}
+
+const char* moe_up_path_name(kernels::moe::UpPath p) noexcept {
+    switch (p) {
+        case kernels::moe::UpPath::s8tc:         return "s8tc";
+        case kernels::moe::UpPath::nvfp4_bf16tc: return "nvfp4_bf16tc";
+        case kernels::moe::UpPath::mxfp4_decode: return "mxfp4_decode";
+        case kernels::moe::UpPath::iq_dp4a:      return "iq_dp4a";
+        case kernels::moe::UpPath::fast_tile:    return "fast_tile";
+        case kernels::moe::UpPath::runtime:      return "runtime";
+    }
+    return "unknown";
+}
+
+const char* moe_down_path_name(kernels::moe::DownPath p) noexcept {
+    switch (p) {
+        case kernels::moe::DownPath::s8tc:         return "s8tc";
+        case kernels::moe::DownPath::nvfp4_bf16tc: return "nvfp4_bf16tc";
+        case kernels::moe::DownPath::mxfp4_decode: return "mxfp4_decode";
+        case kernels::moe::DownPath::iq_dp4a:      return "iq_dp4a";
+        case kernels::moe::DownPath::fast_tile:    return "fast_tile";
+        case kernels::moe::DownPath::runtime:      return "runtime";
+    }
+    return "unknown";
+}
+
+template <class PathEnum, class FmtEnum, class PathNameFn, class FmtNameFn>
+int verify_reachability_2d(const char* router_name,
+                           const std::map<std::pair<PathEnum, FmtEnum>, HitCell>& hits,
+                           const std::vector<std::pair<PathEnum, FmtEnum>>& expected,
+                           PathNameFn path_name, FmtNameFn fmt_name) {
+    int dead = 0;
+    for (const auto& cell : expected) {
+        const auto it = hits.find(cell);
+        const int count = (it != hits.end()) ? it->second.hits : 0;
+        const char* ex = (it != hits.end() && count > 0) ? it->second.example.c_str() : "<NONE>";
+        const std::string_view fname = fmt_name(cell.second);
+        std::printf("[reach2d] router=%-16s path=%-17s fmt=%-*.*s hits=%-5d example=%s%s\n",
+                    router_name, path_name(cell.first), 13, static_cast<int>(fname.size()),
+                    fname.data(), count, ex, count == 0 ? "  <-- DEAD (0 HITS)" : "");
+        if (count == 0) ++dead;
+    }
+    return dead;
+}
+
+int audit_linear_reachability_2d() {
+    using P = nn::LinearPath;
+    using F = weights::DenseFormat;
+    const DummyBuffers buf{};
+    const auto profiles = make_gpu_profiles();
+    constexpr std::array<std::pair<int, int>, 5> k_shapes{{
+        {1, 2048},
+        {2048, 2048},
+        {4096, 4096},
+        {24576, 4096},
+        {151936, 4096},
+    }};
+    std::map<std::pair<P, F>, HitCell> hits;
+
+    auto record = [&](const weights::Dense& w, int m, const GpuProfile& gp) {
+        const P p = nn::pick_linear_path(w, m, gp.facts, gp.paths, true, nullptr, true);
+        auto& cell = hits[{p, w.format}];
+        if (cell.hits == 0) {
+            cell.example = std::string(gp.name) + " (" + std::to_string(w.rows) + "x" +
+                           std::to_string(w.cols) + ") m=" + std::to_string(m);
+        }
+        ++cell.hits;
+    };
+
+    for (F fmt : k_dense_formats) {
+        for (const auto& [rows, cols] : k_shapes) {
+            if (rows == 1 && fmt != F::bf16) continue;
+            const auto w_rm = make_dense_weight(buf, fmt, weights::DenseLayout::row_major, rows, cols);
+            for (int m : k_ms) {
+                for (const auto& gp : profiles) record(w_rm, m, gp);
+            }
+            if (rows > 1 && kernels::dense::s8tc_supports_format(fmt)) {
+                const auto w_s8 =
+                    make_dense_weight(buf, fmt, weights::DenseLayout::s8tc_16x32, rows, cols);
+                for (int m : k_ms) {
+                    for (const auto& gp : profiles) record(w_s8, m, gp);
+                }
+            }
+        }
+    }
+
+    std::vector<std::pair<P, F>> expected{
+        {P::bf16_row1, F::bf16},
+        {P::mxfp8_lt, F::mxfp8},
+#ifdef SEPPIA_HAS_SM120A
+        {P::block_gemm_120a, F::nvfp4},
+        {P::block_gemm_120a, F::mxfp8},
+        {P::block_gemm_120a, F::mxfp8_block32},
+        {P::block_gemm_120a, F::fp8_block},
+        {P::block_gemm_120a, F::fp8},
+#endif
+        {P::mx_mma, F::nvfp4},
+        {P::mx_mma, F::mxfp8},
+        {P::mx_mma, F::mxfp8_block32},
+        {P::mx_mma, F::fp8_block},
+        {P::fp8_a16, F::fp8},
+        {P::gemv, F::bf16},
+        {P::gemv, F::int8},
+        {P::gemv, F::q8_0},
+        {P::gemv, F::q4_k},
+        {P::native_fp8, F::fp8},
+        {P::native_wide, F::bf16},
+        {P::native_wide, F::int8},
+        {P::fp8_dequant, F::q4_k},
+        {P::q8_tc, F::q8_0},
+        {P::w8a8, F::int8},
+        {P::small_gemm_q8, F::q4_k},
+        {P::small_gemm_q8, F::q8_0},
+        {P::bf16_dequant, F::bf16},
+    };
+    const auto fp8_w = make_dense_weight(buf, F::fp8, weights::DenseLayout::row_major, 2048, 2048);
+    for (int m : {9, 16, 32}) {
+        SEPPIA_TEST_CHECK(!kernels::dense::supports_native_wide_gemv(fp8_w, m));
+    }
+    return verify_reachability_2d("nn::linear", hits, expected, linear_path_name,
+                                  [](F f) { return weights::name_of(f); });
+}
+
+int audit_block_gemm_120a_reachability_2d() {
+#ifdef SEPPIA_HAS_SM120A
+    using P = kernels::dense::BlockGemm120aPath;
+    using F = weights::DenseFormat;
+    const DummyBuffers buf{};
+    const auto profiles = make_gpu_profiles();
+    constexpr std::array<F, 5> k_fmts{
+        F::nvfp4, F::mxfp8, F::mxfp8_block32, F::fp8_block, F::fp8};
+    constexpr std::array<std::pair<int, int>, 5> k_shapes{{
+        {512, 2048},
+        {2048, 2048},
+        {4096, 4096},
+        {24576, 4096},
+        {151936, 4096},
+    }};
+    std::map<std::pair<P, F>, HitCell> hits;
+
+    for (F fmt : k_fmts) {
+        for (const auto& [rows, cols] : k_shapes) {
+            const auto w = make_dense_weight(buf, fmt, weights::DenseLayout::row_major, rows, cols);
+            for (int m : k_ms) {
+                for (const auto& gp : profiles) {
+                    const P p = kernels::dense::pick_block_gemm_120a_path(w, m, gp.facts, gp.paths);
+                    if (p == P::none) continue;
+                    auto& cell = hits[{p, fmt}];
+                    if (cell.hits == 0) {
+                        cell.example = std::string(gp.name) + " (" + std::to_string(rows) + "x" +
+                                       std::to_string(cols) + ") m=" + std::to_string(m);
+                    }
+                    ++cell.hits;
+                }
+            }
+        }
+    }
+
+    const std::vector<std::pair<P, F>> expected{
+        {P::nvfp4_tile32, F::nvfp4},
+        {P::nvfp4_tile128, F::nvfp4},
+        {P::mxfp8_tile32, F::mxfp8},
+        {P::mxfp8_tile32, F::mxfp8_block32},
+        {P::mxfp8_tile32, F::fp8_block},
+        {P::mxfp8_tile128, F::mxfp8},
+        {P::mxfp8_tile128, F::mxfp8_block32},
+        {P::mxfp8_tile128, F::fp8_block},
+        {P::mxfp8_tile128, F::fp8},
+    };
+    return verify_reachability_2d("block_gemm_120a", hits, expected, block_gemm_120a_path_name,
+                                  [](F f) { return weights::name_of(f); });
+#else
+    return 0;
+#endif
+}
+
+int audit_s8tc_reachability_2d() {
+    using P = kernels::dense::S8tcPath;
+    using F = weights::DenseFormat;
+    const DummyBuffers buf{};
+    const auto profiles = make_gpu_profiles();
+    constexpr std::array<F, 2> k_fmts{F::q8_0, F::q4_k};
+    constexpr std::array<std::pair<int, int>, 6> k_shapes{{
+        {256, 2048},
+        {1024, 2048},
+        {2048, 2048},
+        {4096, 4096},
+        {24576, 4096},
+        {151936, 4096},
+    }};
+    constexpr std::array<int, 11> k_bf16_ms{1, 2, 4, 8, 9, 12, 16, 20, 24, 32, 48};
+    constexpr std::array<int, 12> k_f32_ms{1, 2, 4, 8, 9, 12, 16, 20, 24, 32, 48, 64};
+    std::map<std::pair<P, F>, HitCell> hits;
+
+    auto record = [&](const weights::Dense& w, int m, bool out_f32, const GpuProfile& gp,
+                      bool has_split) {
+        const P p = kernels::dense::pick_s8tc_path(w, m, out_f32, gp.facts.sms, has_split);
+        if (p == P::none) return;
+        auto& cell = hits[{p, w.format}];
+        if (cell.hits == 0) {
+            cell.example = std::string(gp.name) + " (" + std::to_string(w.rows) + "x" +
+                           std::to_string(w.cols) + ") m=" + std::to_string(m) +
+                           (out_f32 ? " f32" : " bf16") + (has_split ? " sk" : " nosk");
+        }
+        ++cell.hits;
+    };
+
+    for (F fmt : k_fmts) {
+        for (const auto& [rows, cols] : k_shapes) {
+            const auto w = make_dense_weight(buf, fmt, weights::DenseLayout::s8tc_16x32, rows, cols);
+            for (const auto& gp : profiles) {
+                for (bool has_split : {false, true}) {
+                    for (int m : k_bf16_ms) record(w, m, false, gp, has_split);
+                    for (int m : k_f32_ms) record(w, m, true, gp, has_split);
+                }
+            }
+        }
+    }
+
+    const std::vector<std::pair<P, F>> expected{
+        {P::q8_m1_4r, F::q8_0},
+        {P::splitk_bt1_m1, F::q8_0},
+        {P::splitk_bt1_m1, F::q4_k},
+        {P::splitk_bt1, F::q8_0},
+        {P::splitk_bt1, F::q4_k},
+        {P::splitk_bt2, F::q8_0},
+        {P::splitk_bt2, F::q4_k},
+        {P::splitk_bt3, F::q8_0},
+        {P::splitk_bt3, F::q4_k},
+        {P::splitk_bt4, F::q8_0},
+        {P::splitk_bt4, F::q4_k},
+        {P::bt1, F::q8_0},
+        {P::bt1, F::q4_k},
+        {P::bt2, F::q8_0},
+        {P::bt2, F::q4_k},
+        {P::bt3, F::q8_0},
+        {P::bt3, F::q4_k},
+        {P::bt4, F::q8_0},
+        {P::bt4, F::q4_k},
+    };
+    return verify_reachability_2d("dense::s8tc", hits, expected, s8tc_path_name,
+                                  [](F f) { return weights::name_of(f); });
+}
+
+int audit_moe_decode_reachability_2d() {
+    using UP = kernels::moe::UpPath;
+    using DP = kernels::moe::DownPath;
+    using F = weights::ExpertFormat;
+    const DummyBuffers buf{};
+    alignas(64) std::byte ws_buf[64]{};
+    const kernels::moe::Workspace ws{ws_buf, std::size_t{64} << 20, nullptr, 0};
+
+    constexpr std::array<F, 8> k_fmts{
+        F::nvfp4, F::mxfp4, F::mxfp8, F::fp8_block, F::q4_k, F::iq3_s, F::q2_k, F::bf16};
+    constexpr std::array<kernels::moe::Shape, 3> k_shapes{{
+        {2304, 1152, 128, 8, false, 0.0f, kernels::moe::MoeAct::swiglu, 0.0f},
+        {2048, 512, 256, 8, false, 0.0f, kernels::moe::MoeAct::swiglu, 0.0f},
+        {4096, 1536, 128, 8, false, 0.0f, kernels::moe::MoeAct::swiglu, 0.0f},
+    }};
+    constexpr std::array<int, 5> k_decode_ms{1, 2, 4, 8, 16};
+
+    std::map<std::pair<UP, F>, HitCell> up_hits;
+    std::map<std::pair<DP, F>, HitCell> down_hits;
+
+    for (F fmt : k_fmts) {
+        for (const auto& shape : k_shapes) {
+            for (auto layout : {weights::ExpertLayout::row_major, weights::ExpertLayout::s8tc_16x256}) {
+                if (layout == weights::ExpertLayout::s8tc_16x256 && fmt != F::q4_k) continue;
+                weights::Expert ex{};
+                ex.w13 = buf.data;
+                ex.w13_scale = buf.scales;
+                ex.w13_factor = reinterpret_cast<const float*>(buf.zeros);
+                ex.w2 = buf.data;
+                ex.w2_scale = buf.scales;
+                ex.w2_factor = reinterpret_cast<const float*>(buf.zeros);
+                ex.w13_format = fmt;
+                ex.w2_format = fmt;
+                ex.w13_layout = layout;
+                ex.w2_layout = layout;
+                ex.gate_up = weights::GateUpLayout::split;
+                for (int m : k_decode_ms) {
+                    if (m > 8 && fmt != F::nvfp4 && fmt != F::mxfp4) continue;
+                    const UP up = kernels::moe::pick_up_path(ex, m, shape, nullptr, &ws);
+                    auto& uc = up_hits[{up, fmt}];
+                    if (uc.hits == 0) {
+                        uc.example = "(" + std::to_string(shape.hidden) + "," +
+                                     std::to_string(shape.inter) + ") m=" + std::to_string(m);
+                    }
+                    ++uc.hits;
+
+                    const DP dp = kernels::moe::pick_down_path(ex, m, shape, nullptr, ws);
+                    auto& dc = down_hits[{dp, fmt}];
+                    if (dc.hits == 0) {
+                        dc.example = "(" + std::to_string(shape.hidden) + "," +
+                                     std::to_string(shape.inter) + ") m=" + std::to_string(m);
+                    }
+                    ++dc.hits;
+                }
+            }
+        }
+    }
+
+    const std::vector<std::pair<UP, F>> up_expected{
+        {UP::s8tc, F::q4_k},
+        {UP::nvfp4_bf16tc, F::nvfp4},
+        {UP::mxfp4_decode, F::mxfp4},
+        {UP::iq_dp4a, F::iq3_s},
+        {UP::fast_tile, F::mxfp8},
+        {UP::fast_tile, F::fp8_block},
+        {UP::fast_tile, F::q4_k},
+        {UP::runtime, F::bf16},
+    };
+    const std::vector<std::pair<DP, F>> down_expected{
+        {DP::s8tc, F::q4_k},
+        {DP::nvfp4_bf16tc, F::nvfp4},
+        {DP::mxfp4_decode, F::mxfp4},
+        {DP::iq_dp4a, F::iq3_s},
+        {DP::fast_tile, F::mxfp8},
+        {DP::fast_tile, F::fp8_block},
+        {DP::fast_tile, F::q4_k},
+        {DP::runtime, F::bf16},
+    };
+    SEPPIA_TEST_EQ(up_hits.count({UP::fast_tile, F::nvfp4}), std::size_t{0});
+    SEPPIA_TEST_EQ(down_hits.count({DP::fast_tile, F::nvfp4}), std::size_t{0});
+    int dead = 0;
+    dead += verify_reachability_2d("moe::up", up_hits, up_expected, moe_up_path_name,
+                                   [](F f) { return weights::name_of(f); });
+    dead += verify_reachability_2d("moe::down", down_hits, down_expected, moe_down_path_name,
+                                   [](F f) { return weights::name_of(f); });
+    return dead;
+}
+
+void test_dispatch_reachability_2d() {
+    int total_dead = 0;
+    total_dead += audit_linear_reachability_2d();
+    total_dead += audit_block_gemm_120a_reachability_2d();
+    total_dead += audit_s8tc_reachability_2d();
+    total_dead += audit_moe_decode_reachability_2d();
+    SEPPIA_TEST_EQ(total_dead, 0);
+}
+
 }  // namespace
 
 int main() {
@@ -629,5 +1027,6 @@ int main() {
         test_moe_prefill_dispatch_matrix();
         test_split_mlp_dispatch_matrix();
         test_head_dispatch_matrix();
+        test_dispatch_reachability_2d();
     });
 }
