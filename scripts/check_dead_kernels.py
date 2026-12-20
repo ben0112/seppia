@@ -96,7 +96,10 @@ class DeadKernelReport:
 
 
 def _run_tool(cmd: list[str]) -> str:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"required tool not found: {cmd[0]} (install binutils)") from exc
     if proc.returncode != 0:
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}")
     return proc.stdout
@@ -120,7 +123,7 @@ def _strip_clone_suffix(sym_name: str) -> str:
     return CLONE_SUFFIX_RE.sub("", sym_name)
 
 
-def _canonical_demangled_base(demangled: str) -> str:
+def _strip_demangled_signature(demangled: str) -> str:
     text = demangled.strip()
     depth = 0
     param_pos = -1
@@ -157,8 +160,11 @@ def _canonical_demangled_base(demangled: str) -> str:
             angle -= 1
         elif angle == 0:
             out.append(ch)
-    text = "".join(out)
-    text = ANON_NS_RE.sub("", text)
+    return "".join(out)
+
+
+def _canonical_demangled_base(demangled: str) -> str:
+    text = ANON_NS_RE.sub("", _strip_demangled_signature(demangled))
     if "::" in text:
         text = text.rsplit("::", 1)[-1]
     return text
@@ -167,14 +173,17 @@ def _canonical_demangled_base(demangled: str) -> str:
 def demangle_batch(names: list[str]) -> dict[str, str]:
     if not names:
         return {}
-    proc = subprocess.run(
-        ["c++filt"],
-        input="\n".join(names) + "\n",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["c++filt"],
+            input="\n".join(names) + "\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {n: n for n in names}
     if proc.returncode != 0:
         return {n: n for n in names}
     lines = proc.stdout.splitlines()
@@ -545,39 +554,7 @@ def analyze_reachability(members: list[MemberGraph]) -> tuple[list[DeadKernelRep
         kbase = _canonical_demangled_base(dem)
         if "(anonymous namespace)::" in dem:
             return f"{mg.archive_name}:{mg.member_name}:{kbase}", kbase
-        # Named-namespace (often header-defined .cuh) kernels are shared across TUs:
-        # keep fully-qualified namespace::name without template args/params.
-        fq = dem.strip()
-        depth = 0
-        for i in range(len(fq) - 1, -1, -1):
-            if fq[i] == ")":
-                depth += 1
-            elif fq[i] == "(":
-                depth -= 1
-                if depth == 0:
-                    fq = fq[:i].strip()
-                    break
-        angle = 0
-        last_space = -1
-        for i, ch in enumerate(fq):
-            if ch == "<":
-                angle += 1
-            elif ch == ">" and angle > 0:
-                angle -= 1
-            elif ch == " " and angle == 0:
-                last_space = i
-        if last_space >= 0 and not fq[:last_space].strip().endswith("operator"):
-            fq = fq[last_space + 1 :].strip()
-        out_chars: list[str] = []
-        angle = 0
-        for ch in fq:
-            if ch == "<":
-                angle += 1
-            elif ch == ">" and angle > 0:
-                angle -= 1
-            elif angle == 0:
-                out_chars.append(ch)
-        fq_clean = "".join(out_chars)
+        fq_clean = _strip_demangled_signature(dem)
         if "::" in fq_clean:
             return f"shared:{fq_clean}", kbase
         return f"{mg.archive_name}:{mg.member_name}:{kbase}", kbase
