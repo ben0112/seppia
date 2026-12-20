@@ -282,7 +282,7 @@ std::size_t fp8_a16_scratch_bytes(int rows, int cols, int m, const gpu::Facts& f
                                   bool pair_rows) noexcept {
     if (rows <= 0 || cols <= 0 || m <= 1) return 0;
     const int eff_m = std::min(m, k_fp8_a16_max_m);
-    return split_k_bytes(rows, cols, eff_m, facts.sms, pair_rows, false);
+    return split_k_bytes(rows, cols, eff_m, facts.sms, pair_rows, false, facts.has_clusters);
 }
 
 void fp8_a16_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, int out_ld,
