@@ -1197,6 +1197,25 @@ void Qwen4Runtime::upload_prefill_tokens_ring(std::span<const PrefillSlice> slic
         }
         return idx;
     };
+    auto upload_ple_slot = [&](std::size_t idx) {
+        int32_t* const host_prev = state_->host_prefill_ple_prev_pinned[idx];
+        SEPPIA_CHECK(host_prev != nullptr && state_->dev_slot_ple_prev != nullptr,
+                     "qwen4::upload_prefill_tokens: pinned PLE prev ring not initialized");
+        const int n_prev = ple_prev_count(*weights_);
+        const int slots = std::max(1, state_->max_slots);
+        std::fill_n(host_prev, static_cast<std::size_t>(slots) * k_max_ple_ngram, int32_t{-1});
+        if (n_prev > 0) {
+            for (const PrefillSlice& s : slices) {
+                const auto slot_index = static_cast<std::size_t>(s.kv.slot_id);
+                std::copy_n(state_->host_slot_ple_prev[slot_index].data(), n_prev,
+                            host_prev + slot_index * k_max_ple_ngram);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            state_->dev_slot_ple_prev, host_prev,
+            static_cast<std::size_t>(slots) * k_max_ple_ngram * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream));
+    };
 
     if (dev_tokens_dst != nullptr && total_tokens > 0) {
         SEPPIA_CHECK(has_ring, "qwen4::upload_prefill_tokens: pinned token ring unavailable");
@@ -1226,27 +1245,7 @@ void Qwen4Runtime::upload_prefill_tokens_ring(std::span<const PrefillSlice> slic
                                        static_cast<std::size_t>(chunk) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream));
             uploaded += chunk;
-            const bool is_last = uploaded >= total_tokens;
-            if (is_last && upload_ple_prev) {
-                int32_t* const host_prev = state_->host_prefill_ple_prev_pinned[idx];
-                SEPPIA_CHECK(host_prev != nullptr && state_->dev_slot_ple_prev != nullptr,
-                             "qwen4::upload_prefill_tokens: pinned PLE prev ring not initialized");
-                const int n_prev = ple_prev_count(*weights_);
-                const int slots = std::max(1, state_->max_slots);
-                std::fill_n(host_prev, static_cast<std::size_t>(slots) * k_max_ple_ngram,
-                            int32_t{-1});
-                if (n_prev > 0) {
-                    for (const PrefillSlice& s : slices) {
-                        const auto sid = static_cast<std::size_t>(s.kv.slot_id);
-                        std::copy_n(state_->host_slot_ple_prev[sid].data(), n_prev,
-                                    host_prev + sid * k_max_ple_ngram);
-                    }
-                }
-                CUDA_CHECK(cudaMemcpyAsync(
-                    state_->dev_slot_ple_prev, host_prev,
-                    static_cast<std::size_t>(slots) * k_max_ple_ngram * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, stream));
-            }
+            if (uploaded >= total_tokens && upload_ple_prev) upload_ple_slot(idx);
             state_->prefill_tok_done[idx].record(stream);
             state_->prefill_tok_in_flight[idx] = true;
         }
@@ -1255,23 +1254,7 @@ void Qwen4Runtime::upload_prefill_tokens_ring(std::span<const PrefillSlice> slic
 
     if (upload_ple_prev) {
         const std::size_t idx = acquire_ring();
-        int32_t* const host_prev = state_->host_prefill_ple_prev_pinned[idx];
-        SEPPIA_CHECK(host_prev != nullptr && state_->dev_slot_ple_prev != nullptr,
-                     "qwen4::upload_prefill_tokens: pinned PLE prev ring not initialized");
-        const int n_prev = ple_prev_count(*weights_);
-        const int slots = std::max(1, state_->max_slots);
-        std::fill_n(host_prev, static_cast<std::size_t>(slots) * k_max_ple_ngram, int32_t{-1});
-        if (n_prev > 0) {
-            for (const PrefillSlice& s : slices) {
-                const auto sid = static_cast<std::size_t>(s.kv.slot_id);
-                std::copy_n(state_->host_slot_ple_prev[sid].data(), n_prev,
-                            host_prev + sid * k_max_ple_ngram);
-            }
-        }
-        CUDA_CHECK(cudaMemcpyAsync(
-            state_->dev_slot_ple_prev, host_prev,
-            static_cast<std::size_t>(slots) * k_max_ple_ngram * sizeof(int32_t),
-            cudaMemcpyHostToDevice, stream));
+        upload_ple_slot(idx);
         state_->prefill_tok_done[idx].record(stream);
         state_->prefill_tok_in_flight[idx] = true;
     }

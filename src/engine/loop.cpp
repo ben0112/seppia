@@ -909,10 +909,11 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
                     high_stride <<= 1;
                 }
             }
-            const bool below_pivot = active_req.prefill_pos < pivot;
-            const int local_stride = below_pivot ? low_stride : high_stride;
+            const bool use_low =
+                (low_stride == high_stride) || (active_req.prefill_pos < pivot);
+            const int local_stride = use_low ? low_stride : high_stride;
             const int next_ladder =
-                below_pivot
+                use_low
                     ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
                     : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
             const int tail_margin = std::max(page_tokens * 2, local_stride / 4);

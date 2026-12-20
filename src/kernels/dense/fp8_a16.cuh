@@ -546,8 +546,8 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
     }
 }
 
-template <int KWarps, int TokenMmas, int SplitMode>
-struct Fp8KsplitSmem {
+template <int KWarps, int TokenMmas>
+struct Fp8KsplitSmemBase {
     static constexpr int k_tile_k = 64;
     static constexpr int k_group_k = KWarps * k_tile_k;
     static constexpr int k_tile_tokens = TokenMmas * 8;
@@ -560,37 +560,19 @@ struct Fp8KsplitSmem {
     };
 };
 
+template <int KWarps, int TokenMmas, int SplitMode>
+struct Fp8KsplitSmem : Fp8KsplitSmemBase<KWarps, TokenMmas> {};
+
 template <int KWarps, int TokenMmas>
-struct Fp8KsplitSmem<KWarps, TokenMmas, 2> {
-    static constexpr int k_tile_k = 64;
-    static constexpr int k_group_k = KWarps * k_tile_k;
-    static constexpr int k_tile_tokens = TokenMmas * 8;
-    union {
-        struct {
-            uint8_t codes[2][16][k_group_k];
-            __nv_bfloat16 acts[2][KWarps][k_tile_tokens * k_tile_k];
-        } staging;
-        float partial[KWarps * TokenMmas * 32 * 4];
-    };
+struct Fp8KsplitSmem<KWarps, TokenMmas, 2> : Fp8KsplitSmemBase<KWarps, TokenMmas> {
     alignas(16) float4 cluster_partial[1][TokenMmas][32];
 };
 
 template <int KWarps, int TokenMmas>
-struct Fp8KsplitSmem<KWarps, TokenMmas, 4> {
-    static constexpr int k_tile_k = 64;
-    static constexpr int k_group_k = KWarps * k_tile_k;
-    static constexpr int k_tile_tokens = TokenMmas * 8;
-    union {
-        struct {
-            uint8_t codes[2][16][k_group_k];
-            __nv_bfloat16 acts[2][KWarps][k_tile_tokens * k_tile_k];
-        } staging;
-        float partial[KWarps * TokenMmas * 32 * 4];
-    };
+struct Fp8KsplitSmem<KWarps, TokenMmas, 4> : Fp8KsplitSmemBase<KWarps, TokenMmas> {
     alignas(16) float4 cluster_partial[3][TokenMmas][32];
 };
 
-// SplitMode: 0=single-CTA direct, 1=global split-K partial, 2/4=2-CTA/4-CTA Cluster DSMEM reduce.
 template <int KWarps, int TokenMmas, l2::Evict Evict, class Output, int SplitMode>
 __global__ void __launch_bounds__(KWarps * 32,
                                   (KWarps == 8) ? 2 : ((TokenMmas <= 2) ? 4 : ((TokenMmas == 3) ? 3 : 2)))
@@ -1150,7 +1132,7 @@ fp8_a16_simt_fallback_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, 
 
 struct SplitKPlan {
     int kwarps = 4;
-    int split_mode = 0;  // 0=single-CTA, 1=global split-K, 2/4=cluster DSMEM reduce
+    int split_mode = 0;
     int sk = 1;
 };
 

@@ -168,17 +168,6 @@ struct HeadEpi {
     }
 };
 
-__device__ __forceinline__ void store_dense_bf16(uint16_t* dst, std::size_t off, float v,
-                                                 DenseEpilogue epi) {
-    if (epi.kind == DenseEpilogueKind::add_residual) {
-        dst[off] = f32_to_bf16_bits(bf16_bits_to_f32(dst[off]) + v);
-    } else if (epi.kind == DenseEpilogueKind::squared_relu_tanh) {
-        dst[off] = f32_to_bf16_bits(squared_relu_tanh_act(v, epi.act_clamp));
-    } else {
-        dst[off] = f32_to_bf16_bits(v);
-    }
-}
-
 template <int M>
 struct GemvEpi {
     static constexpr int k_inputs = 1;

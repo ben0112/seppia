@@ -167,10 +167,13 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
     }
 
     const bool table_pinned = is_host_ptr_pinned(table.data);
+    bool copied = false;
+    const char* fallback_note = nullptr;
     if (tokens == 1 && table_pinned) {
         const std::int32_t id = host_token_ids[0];
         CUDA_CHECK(cudaMemcpyAsync(out.row(0), base + std::size_t(id) * std::size_t(dim()),
                                    row_bytes, cudaMemcpyHostToDevice, c.stream));
+        copied = true;
     } else if (!stream_is_capturing(c.stream)) {
         HostEmbedStageRing& ring = host_embed_stage_ring();
         std::lock_guard<std::mutex> lk(ring.mu);
@@ -210,21 +213,16 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
                     }
                 }
             }
+            copied = true;
         } else {
-            if (!table_pinned) {
-                perf::state().note("pageable_h2d",
-                                   "Embedding::forward_host: pinned staging unavailable");
-            }
-            for (int t = 0; t < tokens; ++t) {
-                const std::int32_t id = host_token_ids[static_cast<std::size_t>(t)];
-                CUDA_CHECK(cudaMemcpyAsync(out.row(t), base + std::size_t(id) * std::size_t(dim()),
-                                           row_bytes, cudaMemcpyHostToDevice, c.stream));
-            }
+            fallback_note = "Embedding::forward_host: pinned staging unavailable";
         }
     } else {
-        if (!table_pinned) {
-            perf::state().note("pageable_h2d",
-                               "Embedding::forward_host: unpinned table during stream capture");
+        fallback_note = "Embedding::forward_host: unpinned table during stream capture";
+    }
+    if (!copied) {
+        if (!table_pinned && fallback_note != nullptr) {
+            perf::state().note("pageable_h2d", fallback_note);
         }
         for (int t = 0; t < tokens; ++t) {
             const std::int32_t id = host_token_ids[static_cast<std::size_t>(t)];

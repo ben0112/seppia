@@ -873,7 +873,7 @@ void test_embedding(Rng& rng, const GpuContext& gpu) {
     {
         constexpr int k_big_vocab = 32;
         constexpr int k_big_dim = 2048;
-        constexpr int k_big_tokens = 768;  // 768 * 4096 B = 3 MiB > 2 MiB slab
+        constexpr int k_big_tokens = 768;
         const auto big_table = rand_bf16(rng, std::size_t(k_big_vocab) * k_big_dim);
         std::vector<std::int32_t> big_ids(k_big_tokens);
         for (int t = 0; t < k_big_tokens; ++t) big_ids[static_cast<std::size_t>(t)] = t % k_big_vocab;

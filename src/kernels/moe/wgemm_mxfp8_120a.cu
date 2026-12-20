@@ -384,20 +384,8 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_softcap>(smem, acc, n, pb, n0, tid, warp_m,
                                                               warp_n, lane, g);
     if constexpr (k_mode == WgemmMode::down) {
-        __syncthreads();
-        auto* s_last = reinterpret_cast<uint32_t*>(smem);
-        if (tid == 0) {
-            const int prev = atomicAdd(&g.w.tiles[tile_idx].pad, 1);
-            const bool last = (prev + 1 == ntiles_n);
-            if (last) g.w.tiles[tile_idx].pad = 0;
-            s_last[0] = last ? 1u : 0u;
-        }
-        __syncthreads();
-        if (s_last[0] != 0u) {
-            const std::size_t row_bytes = static_cast<std::size_t>(k_cols);
-            l2::discard_range_128b(g.a_codes + static_cast<std::size_t>(pb) * row_bytes,
-                                   static_cast<std::size_t>(n) * row_bytes, tid, k_nt);
-        }
+        discard_down_tile_a_codes(smem, g.w.tiles, tile_idx, ntiles_n, g.a_codes, pb, n,
+                                  static_cast<std::size_t>(k_cols), tid, k_nt);
     }
 }
 

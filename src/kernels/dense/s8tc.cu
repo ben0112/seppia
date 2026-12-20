@@ -18,17 +18,6 @@ namespace {
 
 using namespace detail;
 
-__device__ __forceinline__ void store_s8tc_bf16(uint16_t* dst, std::size_t off, float v,
-                                                DenseEpilogue epi) {
-    if (epi.kind == DenseEpilogueKind::add_residual) {
-        dst[off] = f32_to_bf16_bits(bf16_bits_to_f32(dst[off]) + v);
-    } else if (epi.kind == DenseEpilogueKind::squared_relu_tanh) {
-        dst[off] = f32_to_bf16_bits(squared_relu_tanh_act(v, epi.act_clamp));
-    } else {
-        dst[off] = f32_to_bf16_bits(v);
-    }
-}
-
 int pick_wave_balanced_split_k(int n_tiles, int n_blks, int max_sk, int eff_sms) noexcept {
     if (max_sk < 2 || n_tiles <= 0 || n_blks < 64) return 1;
     if (n_tiles == eff_sms && n_blks >= 128) return 1;
@@ -204,8 +193,8 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                 if constexpr (OutF32) {
                     static_cast<float*>(out)[gr] = round_bf16(s);
                 } else {
-                    store_s8tc_bf16(static_cast<uint16_t*>(out), static_cast<std::size_t>(gr), s,
-                                    epi);
+                    store_dense_bf16(static_cast<uint16_t*>(out), static_cast<std::size_t>(gr), s,
+                                     epi);
                 }
             }
         }
@@ -237,7 +226,7 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                     if constexpr (OutF32) {
                         static_cast<float*>(out)[idx] = round_bf16(s);
                     } else if constexpr (BT == 1) {
-                        store_s8tc_bf16(static_cast<uint16_t*>(out), idx, s, epi);
+                        store_dense_bf16(static_cast<uint16_t*>(out), idx, s, epi);
                     } else {
                         (void)epi;
                         static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(s);
@@ -318,7 +307,7 @@ s8tc_gemv_q8_m1_4r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
             if constexpr (OutF32) {
                 static_cast<float*>(out)[gr] = round_bf16(s);
             } else {
-                store_s8tc_bf16(static_cast<uint16_t*>(out), static_cast<std::size_t>(gr), s, epi);
+                store_dense_bf16(static_cast<uint16_t*>(out), static_cast<std::size_t>(gr), s, epi);
             }
         }
     }
@@ -459,7 +448,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
                 if constexpr (OutF32) {
                     static_cast<float*>(out)[idx] = round_bf16(total);
                 } else if constexpr (BT == 1) {
-                    store_s8tc_bf16(static_cast<uint16_t*>(out), idx, total, epi);
+                    store_dense_bf16(static_cast<uint16_t*>(out), idx, total, epi);
                 } else {
                     (void)epi;
                     static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(total);
@@ -519,7 +508,7 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
                 static_cast<std::size_t>(m_off + lm) * static_cast<std::size_t>(rows) +
                 static_cast<std::size_t>(r);
             if constexpr (OutF32) static_cast<float*>(out)[idx] = round_bf16(v);
-            else if constexpr (BT == 1) store_s8tc_bf16(static_cast<uint16_t*>(out), idx, v, epi);
+            else if constexpr (BT == 1) store_dense_bf16(static_cast<uint16_t*>(out), idx, v, epi);
             else {
                 (void)epi;
                 static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(v);

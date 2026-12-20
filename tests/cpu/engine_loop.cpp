@@ -1336,6 +1336,37 @@ void test_loop_min_checkpoint_gate() {
         SEPPIA_TEST_CHECK(s_exact.reuse == ReuseMode::checkpoint);
         SEPPIA_TEST_CHECK(static_cast<int>(p64k.size()) - s_exact.reused_tokens <= 16);
     }
+
+    {
+        models::BatchSpec c2_spec{};
+        c2_spec.branch_mode = models::BranchMode::checkpointed;
+        c2_spec.page_tokens = 16;
+        c2_spec.min_prefix_align_tokens = 16;
+        c2_spec.max_slots = 4;
+        c2_spec.recommended_max_slots = 4;
+        c2_spec.max_kv_pages = 4096;
+        c2_spec.mapped_kv_pages = 4096;
+        c2_spec.checkpoint_slots = 2;
+
+        FakeBatchRuntime c2_rt(c2_spec, 65536);
+        c2_rt.init_batch_pool({4, 4096, 4096, 2, 0});
+        engine::LoopConfig c2_cfg{};
+        c2_cfg.prefill_chunk_tokens = 2048;
+        engine::Loop c2_loop(c2_rt, nullptr, nullptr, c2_cfg);
+
+        std::vector<int32_t> p48k(49152);
+        for (int i = 0; i < 49152; ++i) p48k[static_cast<std::size_t>(i)] = 3000 + i;
+        (void)c2_loop.generate(Prompt{.ids = p48k}, 2, Sampling{}, {},
+                               [](std::span<const int32_t>) { return true; });
+
+        std::vector<int32_t> div36k(p48k.begin(), p48k.begin() + 36000);
+        div36k.push_back(777777);
+        const GenerateStats s36 = c2_loop.generate(
+            Prompt{.ids = div36k}, 2, Sampling{}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(s36.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(s36.reused_tokens, 32768);
+    }
 }
 
 class FakeHostRamStore final : public tier::Store {
