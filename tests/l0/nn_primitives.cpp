@@ -829,8 +829,72 @@ void test_embedding(Rng& rng, const GpuContext& gpu) {
     emb_host.table = {.data = table.data(), .rows = k_vocab, .cols = k_dim,
                         .format = weights::DenseFormat::bf16};
     emb_host.norm_w = d_norm_w.get();
+
+    {
+        test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "0");
+        perf::state().reset();
+        DeviceArray<__nv_bfloat16> d_out_fallback(std::size_t(tokens) * k_dim);
+        emb_host.forward_host(c, ids, {d_out_fallback.get(), tokens, k_dim});
+        gpu.sync();
+        SEPPIA_TEST_CHECK(test::perf_note_count("pageable_h2d") >= std::size_t{1});
+        std::vector<__nv_bfloat16> gathered_fb(std::size_t(tokens) * k_dim);
+        for (int t = 0; t < tokens; ++t) {
+            const int id = ids[static_cast<std::size_t>(t)];
+            for (int j = 0; j < k_dim; ++j) {
+                gathered_fb[std::size_t(t) * k_dim + std::size_t(j)] =
+                    table[std::size_t(id) * k_dim + std::size_t(j)];
+            }
+        }
+        const auto ref_fb = cpu_norm_ref(gathered_fb, tokens, k_dim, 1e-6f, false, &norm_w);
+        SEPPIA_TEST_CHECK(max_abs(d_out_fallback.download(), ref_fb) < 3e-2);
+    }
+
+    perf::state().reset();
     emb_host.forward_host(c, ids, {d_out_host.get(), tokens, k_dim});
     gpu.sync();
+    SEPPIA_TEST_EQ(test::perf_note_count("pageable_h2d"), std::size_t{0});
+
+    {
+        const std::vector<std::int32_t> empty_ids{};
+        emb_host.forward_host(c, empty_ids, {nullptr, 0, k_dim});
+
+        for (const std::int32_t bad_id : {-1, k_vocab}) {
+            bool threw = false;
+            try {
+                const std::vector<std::int32_t> bad_ids{bad_id};
+                emb_host.forward_host(c, bad_ids, {d_out_host.get(), 1, k_dim});
+            } catch (const std::out_of_range&) {
+                threw = true;
+            }
+            SEPPIA_TEST_CHECK(threw);
+        }
+    }
+
+    {
+        constexpr int k_big_vocab = 32;
+        constexpr int k_big_dim = 2048;
+        constexpr int k_big_tokens = 768;  // 768 * 4096 B = 3 MiB > 2 MiB slab
+        const auto big_table = rand_bf16(rng, std::size_t(k_big_vocab) * k_big_dim);
+        std::vector<std::int32_t> big_ids(k_big_tokens);
+        for (int t = 0; t < k_big_tokens; ++t) big_ids[static_cast<std::size_t>(t)] = t % k_big_vocab;
+        DeviceArray<__nv_bfloat16> d_big_out(std::size_t(k_big_tokens) * k_big_dim);
+        nn::Embedding emb_big{};
+        emb_big.table = {.data = big_table.data(), .rows = k_big_vocab, .cols = k_big_dim,
+                         .format = weights::DenseFormat::bf16};
+        perf::state().reset();
+        emb_big.forward_host(c, big_ids, {d_big_out.get(), k_big_tokens, k_big_dim});
+        gpu.sync();
+        SEPPIA_TEST_EQ(test::perf_note_count("pageable_h2d"), std::size_t{0});
+        const auto got_big = d_big_out.download();
+        for (int t : {0, 1, 511, 512, k_big_tokens - 1}) {
+            const int id = big_ids[static_cast<std::size_t>(t)];
+            for (int j = 0; j < k_big_dim; ++j) {
+                const auto got = got_big[std::size_t(t) * k_big_dim + std::size_t(j)];
+                const auto exp = big_table[std::size_t(id) * k_big_dim + std::size_t(j)];
+                SEPPIA_TEST_CHECK(std::memcmp(&got, &exp, sizeof(__nv_bfloat16)) == 0);
+            }
+        }
+    }
 
     std::vector<__nv_bfloat16> gathered(std::size_t(tokens) * k_dim);
     std::vector<double> ref_plain(std::size_t(tokens) * k_dim);
