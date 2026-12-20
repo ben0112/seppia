@@ -784,6 +784,360 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     }
 }
 
+__global__ void __launch_bounds__(256)
+quantize_nvfp4_pt_kernel(const uint16_t* __restrict__ x, int rows, int n_blks, int ht,
+                         uint2* __restrict__ out_codes_pt, uint32_t* __restrict__ out_scales_pt,
+                         float* __restrict__ out_factors) {
+    __shared__ float sm[8];
+    const int r = static_cast<int>(blockIdx.x);
+    const int h = r >> 3;
+    const int g_id = r & 7;
+    const int grp = h >> 2;
+    const int h_sub = h & 3;
+    const int sfb_groups = (ht + 3) >> 2;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sub = tid & 3;
+    const int quad_base = (tid & 31) & ~3;
+    const unsigned quad_mask = 0xFu << quad_base;
+
+    pdl_wait();
+    if (r >= rows) {
+        for (int blk = tid; blk < n_blks; blk += 256) {
+            const int ks = blk >> 2;
+            out_codes_pt[(ks * ht + h) * 32 + g_id * 4 + sub] = make_uint2(0u, 0u);
+            if (sub == 0) {
+                out_scales_pt[(ks * sfb_groups + grp) * 32 + g_id * 4 + h_sub] = 0u;
+            }
+        }
+        pdl_trigger();
+        return;
+    }
+
+    const auto* xr = reinterpret_cast<const uint4*>(
+        x + static_cast<std::size_t>(r) * static_cast<std::size_t>(n_blks * 16));
+    float local_amax = 0.0f;
+    uint4 v0_cached = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v1_cached = make_uint4(0u, 0u, 0u, 0u);
+    float blk_amax_cached = 0.0f;
+    if (n_blks <= 256) {
+        if (tid < n_blks) {
+            v0_cached = pdl_load_gpu_relaxed_u4(xr + 2 * tid);
+            v1_cached = pdl_load_gpu_relaxed_u4(xr + 2 * tid + 1);
+            blk_amax_cached =
+                fmaxf(nvfp4::bf16x8_finite_amax(v0_cached), nvfp4::bf16x8_finite_amax(v1_cached));
+            local_amax = blk_amax_cached;
+        }
+    } else {
+        for (int blk = tid; blk < n_blks; blk += 256) {
+            const uint4 v0 = pdl_load_gpu_relaxed_u4(xr + 2 * blk);
+            const uint4 v1 = pdl_load_gpu_relaxed_u4(xr + 2 * blk + 1);
+            local_amax = fmaxf(
+                local_amax, fmaxf(nvfp4::bf16x8_finite_amax(v0), nvfp4::bf16x8_finite_amax(v1)));
+        }
+    }
+    const float row_amax = block_reduce_max_256(local_amax, sm, 0.0f);
+    float row_factor = 0.0f;
+    float inv_row_factor = 0.0f;
+    nvfp4::compute_row_factors(row_amax, row_factor, inv_row_factor);
+    if (tid == 0) out_factors[r] = row_factor;
+
+    auto emit_pt = [&](int blk, const uint4& v0, const uint4& v1, float blk_amax) {
+        uint2 code16 = make_uint2(0u, 0u);
+        uint8_t sc = 0u;
+        nvfp4::emit_block16(v0, v1, blk_amax, row_factor, inv_row_factor, &code16, &sc);
+        const uint32_t x0 = __shfl_sync(quad_mask, code16.x, quad_base + (sub >> 1));
+        const uint32_t y0 = __shfl_sync(quad_mask, code16.y, quad_base + (sub >> 1));
+        const uint32_t x1 = __shfl_sync(quad_mask, code16.x, quad_base + 2 + (sub >> 1));
+        const uint32_t y1 = __shfl_sync(quad_mask, code16.y, quad_base + 2 + (sub >> 1));
+        const int ks = blk >> 2;
+        out_codes_pt[(ks * ht + h) * 32 + g_id * 4 + sub] =
+            make_uint2((sub & 1) ? y0 : x0, (sub & 1) ? y1 : x1);
+        const uint32_t s0 = __shfl_sync(quad_mask, static_cast<uint32_t>(sc), quad_base + 0);
+        const uint32_t s1 = __shfl_sync(quad_mask, static_cast<uint32_t>(sc), quad_base + 1);
+        const uint32_t s2 = __shfl_sync(quad_mask, static_cast<uint32_t>(sc), quad_base + 2);
+        const uint32_t s3 = __shfl_sync(quad_mask, static_cast<uint32_t>(sc), quad_base + 3);
+        if (sub == 0) {
+            out_scales_pt[(ks * sfb_groups + grp) * 32 + g_id * 4 + h_sub] =
+                s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+        }
+    };
+
+    if (n_blks <= 256) {
+        if (tid < n_blks) emit_pt(tid, v0_cached, v1_cached, blk_amax_cached);
+    } else {
+        for (int blk = tid; blk < n_blks; blk += 256) {
+            const uint4 v0 = pdl_load_gpu_relaxed_u4(xr + 2 * blk);
+            const uint4 v1 = pdl_load_gpu_relaxed_u4(xr + 2 * blk + 1);
+            const float blk_amax =
+                fmaxf(nvfp4::bf16x8_finite_amax(v0), nvfp4::bf16x8_finite_amax(v1));
+            emit_pt(blk, v0, v1, blk_amax);
+        }
+    }
+    pdl_trigger();
+}
+
+__device__ __forceinline__ void transpose_w_u4_to_mma_a(const uint4& v, int c,
+                                                        uint32_t (&a)[4]) {
+    const uint32_t p0 = (c & 1) ? v.x : v.y;
+    const uint32_t q0 = __shfl_xor_sync(0xFFFFFFFFu, p0, 1);
+    const uint32_t p1 = (c & 1) ? v.z : v.w;
+    const uint32_t q1 = __shfl_xor_sync(0xFFFFFFFFu, p1, 1);
+    const uint32_t t0 = (c & 1) ? q0 : v.x;
+    const uint32_t t1 = (c & 1) ? v.y : q0;
+    const uint32_t t2 = (c & 1) ? q1 : v.z;
+    const uint32_t t3 = (c & 1) ? v.w : q1;
+    const uint32_t r0 = (c & 2) ? t0 : t2;
+    const uint32_t s0 = __shfl_xor_sync(0xFFFFFFFFu, r0, 2);
+    const uint32_t r1 = (c & 2) ? t1 : t3;
+    const uint32_t s1 = __shfl_xor_sync(0xFFFFFFFFu, r1, 2);
+    a[0] = (c & 2) ? s0 : t0;
+    a[2] = (c & 2) ? s1 : t1;
+    a[1] = (c & 2) ? t2 : s0;
+    a[3] = (c & 2) ? t3 : s1;
+}
+
+template <int k_h, int k_ht>
+__device__ __forceinline__ void nvfp4_narrow_mma_h(float (&acc)[k_ht][4], const uint32_t (&a)[4],
+                                                   uint32_t sfa, uint32_t sfb,
+                                                   const uint2* a_codes_pt, int ks, int lane) {
+    if constexpr (k_h < k_ht) {
+        const uint2 b = pdl_load_gpu_relaxed_u2(a_codes_pt + (ks * k_ht + k_h) * 32 + lane);
+#if SEPPIA_HAS_SM120_FAMILY
+        mma_m16n8k64_nvfp4<0, 0, 0, k_h & 3>(acc[k_h], a, b.x, b.y, sfa, sfb);
+#else
+        (void)acc;
+        (void)a;
+        (void)sfa;
+        (void)sfb;
+        (void)b;
+#endif
+    } else {
+        (void)acc;
+        (void)a;
+        (void)sfa;
+        (void)sfb;
+        (void)a_codes_pt;
+        (void)ks;
+        (void)lane;
+    }
+}
+
+template <int k_ht, DenseEpilogueKind k_epi>
+__global__ void __launch_bounds__(128, k_ht <= 4 ? 4 : 2)
+block_gemm_nvfp4_narrow_120a_kernel(const BlockGemmArgs g) {
+    static_assert(k_ht >= 1 && k_ht <= 8);
+    constexpr int k_nt_narrow = 16;
+    constexpr int k_kw = 4;
+    constexpr int k_sfb_groups = (k_ht + 3) >> 2;
+    constexpr bool k_prefetch = (k_ht <= 7);
+
+    const int n0 = static_cast<int>(blockIdx.x) * k_nt_narrow;
+    if (n0 >= g.n) {
+        pdl_wait();
+        pdl_trigger();
+        return;
+    }
+    const int n_lim = min(k_nt_narrow, g.n - n0);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g_id = lane >> 2;
+    const int c = lane & 3;
+    const int n_k64 = g.k >> 6;
+    const std::size_t code_row_bytes = static_cast<std::size_t>(g.k >> 1);
+    const std::size_t scale_row_bytes = static_cast<std::size_t>(g.k >> 4);
+    const uint64_t evict_pol = l2::policy<l2::Evict::first>();
+
+    const int w_ld_row = n0 + (c >> 1) * 8 + g_id;
+    const int w_ld_half = c & 1;
+    const bool w_ld_ok = w_ld_row < g.n;
+    const uint8_t* w_row_ptr =
+        w_ld_ok ? (g.w_codes + static_cast<std::size_t>(w_ld_row) * code_row_bytes +
+                   static_cast<std::size_t>(w_ld_half) * 16u)
+                : nullptr;
+
+    const int w_sc_row = n0 + c * 8 + g_id;
+    const bool w_sc_ok = (c < 2) && (w_sc_row < g.n);
+    const uint8_t* w_sc_ptr =
+        w_sc_ok ? (static_cast<const uint8_t*>(g.w_scales) +
+                   static_cast<std::size_t>(w_sc_row) * scale_row_bytes)
+                : nullptr;
+
+    auto load_w_u4 = [&](int ks) -> uint4 {
+        if (!w_ld_ok) return make_uint4(0u, 0u, 0u, 0u);
+        return l2::ld_stream<l2::Evict::first>(w_row_ptr + static_cast<std::size_t>(ks) * 32u,
+                                               evict_pol);
+    };
+    auto load_w_sc = [&](int ks) -> uint32_t {
+        if (!w_sc_ok) return 0u;
+        return l2::ld_stream_u32<l2::Evict::first>(w_sc_ptr + static_cast<std::size_t>(ks) * 4u,
+                                                   evict_pol);
+    };
+
+    uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sfa_cur = 0u;
+    if (warp < n_k64) {
+        w_cur = load_w_u4(warp);
+        sfa_cur = load_w_sc(warp);
+    }
+
+    pdl_wait();
+    pdl_trigger();
+
+    const auto* a_codes_pt = reinterpret_cast<const uint2*>(g.a_codes);
+    const auto* a_scales_pt = reinterpret_cast<const uint32_t*>(g.a_scales);
+
+    float acc[k_ht][4];
+#pragma unroll
+    for (int h = 0; h < k_ht; ++h) {
+        acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.0f;
+    }
+
+#pragma unroll 1
+    for (int ks = warp; ks < n_k64; ks += k_kw) {
+        uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t sfa_nxt = 0u;
+        if constexpr (k_prefetch) {
+            if (ks + k_kw < n_k64) {
+                w_nxt = load_w_u4(ks + k_kw);
+                sfa_nxt = load_w_sc(ks + k_kw);
+            }
+        } else {
+            if (ks > warp) {
+                w_cur = load_w_u4(ks);
+                sfa_cur = load_w_sc(ks);
+            }
+        }
+
+        uint32_t a[4];
+        transpose_w_u4_to_mma_a(w_cur, c, a);
+
+        const uint32_t sfb0 =
+            (c < k_ht) ? pdl_load_gpu_relaxed_u32(a_scales_pt + (ks * k_sfb_groups) * 32 + lane)
+                       : 0u;
+        uint32_t sfb1 = 0u;
+        if constexpr (k_ht > 4) {
+            sfb1 = ((4 + c) < k_ht)
+                       ? pdl_load_gpu_relaxed_u32(a_scales_pt + (ks * k_sfb_groups + 1) * 32 + lane)
+                       : 0u;
+        }
+
+        nvfp4_narrow_mma_h<0, k_ht>(acc, a, sfa_cur, sfb0, a_codes_pt, ks, lane);
+        nvfp4_narrow_mma_h<1, k_ht>(acc, a, sfa_cur, sfb0, a_codes_pt, ks, lane);
+        nvfp4_narrow_mma_h<2, k_ht>(acc, a, sfa_cur, sfb0, a_codes_pt, ks, lane);
+        nvfp4_narrow_mma_h<3, k_ht>(acc, a, sfa_cur, sfb0, a_codes_pt, ks, lane);
+        nvfp4_narrow_mma_h<4, k_ht>(acc, a, sfa_cur, sfb1, a_codes_pt, ks, lane);
+        nvfp4_narrow_mma_h<5, k_ht>(acc, a, sfa_cur, sfb1, a_codes_pt, ks, lane);
+        nvfp4_narrow_mma_h<6, k_ht>(acc, a, sfa_cur, sfb1, a_codes_pt, ks, lane);
+        nvfp4_narrow_mma_h<7, k_ht>(acc, a, sfa_cur, sfb1, a_codes_pt, ks, lane);
+
+        if constexpr (k_prefetch) {
+            w_cur = w_nxt;
+            sfa_cur = sfa_nxt;
+        }
+    }
+
+    __shared__ float s_red[k_kw][k_ht][4][32];
+    __shared__ uint16_t s_out[k_ht * 8][k_nt_narrow];
+
+#pragma unroll
+    for (int h = 0; h < k_ht; ++h) {
+        s_red[warp][h][0][lane] = acc[h][0];
+        s_red[warp][h][1][lane] = acc[h][1];
+        s_red[warp][h][2][lane] = acc[h][2];
+        s_red[warp][h][3][lane] = acc[h][3];
+    }
+    __syncthreads();
+
+    for (int h = warp; h < k_ht; h += k_kw) {
+        float v0 = s_red[0][h][0][lane] + s_red[1][h][0][lane] + s_red[2][h][0][lane] +
+                   s_red[3][h][0][lane];
+        float v1 = s_red[0][h][1][lane] + s_red[1][h][1][lane] + s_red[2][h][1][lane] +
+                   s_red[3][h][1][lane];
+        float v2 = s_red[0][h][2][lane] + s_red[1][h][2][lane] + s_red[2][h][2][lane] +
+                   s_red[3][h][2][lane];
+        float v3 = s_red[0][h][3][lane] + s_red[1][h][3][lane] + s_red[2][h][3][lane] +
+                   s_red[3][h][3][lane];
+        const int t0 = h * 8 + c * 2;
+        const int t1 = t0 + 1;
+        const float sc0 =
+            (t0 < g.m) ? pdl_load_gpu_relaxed_f32(g.a_factors + t0) * g.global_scale : 0.0f;
+        const float sc1 =
+            (t1 < g.m) ? pdl_load_gpu_relaxed_f32(g.a_factors + t1) * g.global_scale : 0.0f;
+        v0 *= sc0;
+        v1 *= sc1;
+        v2 *= sc0;
+        v3 *= sc1;
+        if constexpr (k_epi == DenseEpilogueKind::squared_relu_tanh) {
+            v0 = squared_relu_tanh_act(v0, g.epi.act_clamp);
+            v1 = squared_relu_tanh_act(v1, g.epi.act_clamp);
+            v2 = squared_relu_tanh_act(v2, g.epi.act_clamp);
+            v3 = squared_relu_tanh_act(v3, g.epi.act_clamp);
+        }
+        if (t0 < g.m) {
+            s_out[t0][g_id] = f32_to_bf16_bits(v0);
+            s_out[t0][g_id + 8] = f32_to_bf16_bits(v2);
+        }
+        if (t1 < g.m) {
+            s_out[t1][g_id] = f32_to_bf16_bits(v1);
+            s_out[t1][g_id + 8] = f32_to_bf16_bits(v3);
+        }
+    }
+    __syncthreads();
+
+    if (n_lim == k_nt_narrow && (g.n & 7) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(g.out_bf16) & 15u) == 0u) {
+        if (tid < g.m * 2) {
+            const int t = tid >> 1;
+            const int half8 = (tid & 1) * 8;
+            const uint4 v = *reinterpret_cast<const uint4*>(&s_out[t][half8]);
+            auto* dst = reinterpret_cast<uint4*>(
+                g.out_bf16 + static_cast<std::size_t>(t) * static_cast<std::size_t>(g.n) + n0 +
+                half8);
+            if constexpr (k_epi == DenseEpilogueKind::add_residual) {
+                const uint4 cur = *dst;
+                *dst = make_uint4(add_bf16x2_f32(cur.x, v.x), add_bf16x2_f32(cur.y, v.y),
+                                  add_bf16x2_f32(cur.z, v.z), add_bf16x2_f32(cur.w, v.w));
+            } else {
+                *dst = v;
+            }
+        }
+    } else {
+        for (int idx = tid; idx < g.m * n_lim; idx += 128) {
+            const int t = idx / n_lim;
+            const int cl = idx - t * n_lim;
+            const std::size_t off =
+                static_cast<std::size_t>(t) * static_cast<std::size_t>(g.n) + n0 + cl;
+            const uint16_t v = s_out[t][cl];
+            if constexpr (k_epi == DenseEpilogueKind::add_residual) {
+                g.out_bf16[off] =
+                    f32_to_bf16_bits(bf16_bits_to_f32(g.out_bf16[off]) + bf16_bits_to_f32(v));
+            } else {
+                g.out_bf16[off] = v;
+            }
+        }
+    }
+}
+
+template <DenseEpilogueKind k_epi>
+void launch_nvfp4_narrow_epi(int m, int n, bool use_pdl, cudaStream_t stream,
+                             const BlockGemmArgs& g) {
+    const int ht = (m + 7) / 8;
+    const dim3 grid(static_cast<unsigned>((n + 15) / 16));
+    switch (ht) {
+        case 1:
+            CUDA_CHECK(pdl_launch(block_gemm_nvfp4_narrow_120a_kernel<1, k_epi>, grid, dim3(128), 0,
+                                  stream, use_pdl, g));
+            break;
+        case 2:
+            CUDA_CHECK(pdl_launch(block_gemm_nvfp4_narrow_120a_kernel<2, k_epi>, grid, dim3(128), 0,
+                                  stream, use_pdl, g));
+            break;
+        default:
+            SEPPIA_UNREACHABLE();
+    }
+}
+
 template <DenseFormat k_fmt, DenseEpilogueKind k_epi>
 void launch_mxfp8_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
                            const BlockGemmArgs& g) {
@@ -849,6 +1203,13 @@ bool nvfp4_prefers_mx_decode(int rows, int m, int sms) noexcept {
     return grid_n < sm_count;
 }
 
+bool use_narrow_nvfp4(int rows, int m, int sms) noexcept {
+    if (m < 2 || m > 16) return false;
+    const int grid_n = (rows + k_tn - 1) / k_tn;
+    const int sm_count = sms > 0 ? sms : 128;
+    return grid_n < sm_count;
+}
+
 }  // namespace
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
@@ -890,10 +1251,16 @@ std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexce
     const std::size_t done_bytes =
         (m >= 128) ? math::align_up(m_tiles * sizeof(uint32_t), std::size_t{256}) : 0u;
     if (w.format == DenseFormat::nvfp4) {
+        const std::size_t code_rows =
+            (m >= 2 && m <= 16) ? static_cast<std::size_t>(((m + 7) / 8) * 8)
+                                : static_cast<std::size_t>(m);
+        const std::size_t scale_rows =
+            (m >= 2 && m <= 16) ? static_cast<std::size_t>(32)
+                                : static_cast<std::size_t>(m);
         const std::size_t code_bytes = math::align_up(
-            static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 1), std::size_t{256});
+            code_rows * static_cast<std::size_t>(w.cols >> 1), std::size_t{256});
         const std::size_t scale_bytes = math::align_up(
-            static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 4), std::size_t{256});
+            scale_rows * static_cast<std::size_t>(w.cols >> 4), std::size_t{256});
         const std::size_t factor_bytes =
             math::align_up(static_cast<std::size_t>(m) * sizeof(float), std::size_t{256});
         return code_bytes + scale_bytes + factor_bytes + done_bytes;
@@ -921,6 +1288,47 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
     const int m_tiles = (m + 127) / 128;
     auto* base = static_cast<std::byte*>(ws);
     if (w.format == DenseFormat::nvfp4) {
+        if (use_narrow_nvfp4(w.rows, m, facts.sms)) {
+            SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(x_bf16) & 15u) == 0u,
+                         "dense::block_gemm_120a: nvfp4 narrow unaligned x_bf16");
+            const int ht = (m + 7) / 8;
+            const std::size_t code_bytes = math::align_up(
+                static_cast<std::size_t>(ht * 8) * static_cast<std::size_t>(w.cols >> 1),
+                std::size_t{256});
+            const std::size_t scale_bytes = math::align_up(
+                static_cast<std::size_t>(((ht + 3) / 4) * 32) *
+                    static_cast<std::size_t>(w.cols >> 4),
+                std::size_t{256});
+            auto* a_codes_pt = reinterpret_cast<uint2*>(base);
+            auto* a_scales_pt = reinterpret_cast<uint32_t*>(base + code_bytes);
+            auto* a_factors = reinterpret_cast<float*>(base + code_bytes + scale_bytes);
+            CUDA_CHECK(pdl_launch(quantize_nvfp4_pt_kernel, dim3(static_cast<unsigned>(ht * 8)),
+                                  dim3(256), 0, stream, use_pdl,
+                                  static_cast<const uint16_t*>(x_bf16), m, w.cols >> 4, ht,
+                                  a_codes_pt, a_scales_pt, a_factors));
+            const BlockGemmArgs g{static_cast<const uint8_t*>(w.data),
+                                  w.scales,
+                                  reinterpret_cast<const uint8_t*>(a_codes_pt),
+                                  reinterpret_cast<const uint8_t*>(a_scales_pt),
+                                  a_factors,
+                                  static_cast<uint16_t*>(out_bf16),
+                                  nullptr,
+                                  w.global_scale,
+                                  m,
+                                  w.rows,
+                                  w.cols,
+                                  epi};
+            if (epi.kind == DenseEpilogueKind::add_residual) {
+                launch_nvfp4_narrow_epi<DenseEpilogueKind::add_residual>(m, w.rows, use_pdl, stream,
+                                                                         g);
+            } else if (epi.kind == DenseEpilogueKind::squared_relu_tanh) {
+                launch_nvfp4_narrow_epi<DenseEpilogueKind::squared_relu_tanh>(m, w.rows, use_pdl,
+                                                                              stream, g);
+            } else {
+                launch_nvfp4_narrow_epi<DenseEpilogueKind::none>(m, w.rows, use_pdl, stream, g);
+            }
+            return;
+        }
         const std::size_t code_bytes = math::align_up(
             static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols >> 1), std::size_t{256});
         const std::size_t scale_bytes = math::align_up(
