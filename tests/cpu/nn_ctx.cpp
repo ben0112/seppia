@@ -892,6 +892,16 @@ void test_nn_quant_act_fused_invariant_sweep() {
             const auto spec = weights::dense_spec(fmt);
             for (const auto& [rows, cols] : k_shapes) {
                 verify_weight(prof, make_dense(fmt, weights::DenseLayout::row_major, rows, cols));
+                if (fmt == weights::DenseFormat::nvfp4) {
+                    weights::Dense nv_lt =
+                        make_dense(fmt, weights::DenseLayout::row_major, rows, cols);
+                    nv_lt.act_scale = 2.0f;
+                    verify_weight(prof, nv_lt);
+                    weights::Dense nv_a16 =
+                        make_dense(fmt, weights::DenseLayout::row_major, rows, cols);
+                    nv_a16.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                    verify_weight(prof, nv_a16);
+                }
                 if (spec.s8tc_tile_bytes > 0) {
                     verify_weight(prof,
                                   make_dense(fmt, weights::DenseLayout::s8tc_16x32, rows, cols));

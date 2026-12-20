@@ -24,7 +24,7 @@ namespace {
 inline constexpr std::size_t k_max_cached_algos = 1024;
 inline constexpr int k_pinned_algo_id = 21;
 inline constexpr int k_pinned_min_k = 1024;
-inline constexpr int k_max_heur = 16;
+inline constexpr int k_heuristic_candidates = 16;
 
 enum class BlockScaleMode : uint8_t {
     none = 0,
@@ -429,8 +429,8 @@ CachedAlgo select_algo(int device, const Gemm& g, Descs& d, std::size_t ws_bytes
     if (ws_bytes > 0) set_workspace(ws_bytes);
     const bool scan_fp8 = want_pinned && g.ab_type == CUDA_R_8F_E4M3;
     const bool scan_nvfp4 = (g.block_scale == BlockScaleMode::nvfp4_vec16);
-    const int req_count = (scan_fp8 || scan_nvfp4) ? k_max_heur : 1;
-    cublasLtMatmulHeuristicResult_t picks[k_max_heur]{};
+    const int req_count = (scan_fp8 || scan_nvfp4) ? k_heuristic_candidates : 1;
+    cublasLtMatmulHeuristicResult_t picks[k_heuristic_candidates]{};
     int found = 0;
     auto query_heuristic = [&]() {
         found = 0;
@@ -618,7 +618,7 @@ bool probe_block_scaled_gemm(int device_id, BlockScaleMode mode) noexcept {
                 supported = (cublasLtMatmulAlgoGetHeuristic(handle(dev), d.op, d.w, d.x, d.y, d.y,
                                                             d.pref, 1, &res, &found) ==
                              CUBLAS_STATUS_SUCCESS) &&
-                            found > 0;
+                            found > 0 && res.state == CUBLAS_STATUS_SUCCESS;
             }
         }
         std::lock_guard lock(probe_mu);

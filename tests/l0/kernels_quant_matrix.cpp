@@ -1168,8 +1168,13 @@ void test_blas_nvfp4_gemm_and_linear_lt(Rng& rng, const gpu::Facts& facts, const
                                         Stream stream) {
     using F = weights::DenseFormat;
     using EK = kernels::dense::DenseEpilogueKind;
-    const bool expect_supported = facts.has_block_scaled_mma && facts.cc() >= 120;
-    SEPPIA_TEST_EQ(kernels::blas::supports_nvfp4_gemm(), expect_supported);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    const bool expect_blas = facts.cc() >= 120;
+#else
+    const bool expect_blas = false;
+#endif
+    const bool expect_quant_lt = expect_blas && facts.has_block_scaled_mma;
+    SEPPIA_TEST_EQ(kernels::blas::supports_nvfp4_gemm(), expect_blas);
 
     DeviceArray<uint8_t> d_a(sz(64, 64));
     DeviceArray<uint8_t> d_b(sz(64, 64));
@@ -1198,13 +1203,14 @@ void test_blas_nvfp4_gemm_and_linear_lt(Rng& rng, const gpu::Facts& facts, const
         std::numeric_limits<float>::quiet_NaN(), d_ws.get(), d_ws.bytes(), stream));
     SEPPIA_TEST_EQ(cudaGetLastError(), cudaSuccess);
 
-    if (!expect_supported) {
+    if (!expect_blas) {
         SEPPIA_TEST_CHECK(!kernels::blas::nvfp4_gemm(d_a.get(), d_sa.get(), 128, d_b.get(),
                                                      d_sb.get(), 128, d_y.get(), 64, 64, 64, 128,
                                                      1.0f, d_ws.get(), d_ws.bytes(), stream));
         SEPPIA_TEST_EQ(cudaGetLastError(), cudaSuccess);
         return;
     }
+    if (!expect_quant_lt) return;
 
     constexpr float k_act_scale = 2.0f;
     for (int m : {64, 65, 131}) {
