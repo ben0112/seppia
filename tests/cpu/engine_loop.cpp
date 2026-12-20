@@ -1290,6 +1290,52 @@ void test_loop_min_checkpoint_gate() {
         Prompt{.ids = long_b}, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
     SEPPIA_TEST_CHECK(slb.reuse == ReuseMode::checkpoint);
     SEPPIA_TEST_EQ(slb.reused_tokens, 64);
+
+    {
+        models::BatchSpec hspec{};
+        hspec.branch_mode = models::BranchMode::checkpointed;
+        hspec.page_tokens = 16;
+        hspec.min_prefix_align_tokens = 16;
+        hspec.max_slots = 4;
+        hspec.recommended_max_slots = 4;
+        hspec.max_kv_pages = 8192;
+        hspec.mapped_kv_pages = 8192;
+        hspec.checkpoint_slots = 12;
+
+        FakeBatchRuntime hrt(hspec, 131072);
+        hrt.init_batch_pool({4, 8192, 8192, 12, 0});
+        engine::LoopConfig hcfg{};
+        hcfg.prefill_chunk_tokens = 2048;
+        engine::Loop hloop(hrt, nullptr, nullptr, hcfg);
+
+        std::vector<int32_t> p64k(65536);
+        for (int i = 0; i < 65536; ++i) p64k[static_cast<std::size_t>(i)] = 1000 + i;
+        (void)hloop.generate(Prompt{.ids = p64k}, 2, Sampling{}, {},
+                             [](std::span<const int32_t>) { return true; });
+
+        std::vector<int32_t> div12k(p64k.begin(), p64k.begin() + 12288);
+        div12k.push_back(999999);
+        const GenerateStats s12 = hloop.generate(
+            Prompt{.ids = div12k}, 2, Sampling{}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(s12.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_CHECK(s12.reused_tokens >= 8192);
+        SEPPIA_TEST_CHECK(static_cast<int>(div12k.size()) - s12.reused_tokens <= 4096);
+
+        std::vector<int32_t> div50k(p64k.begin(), p64k.begin() + 50000);
+        div50k.push_back(888888);
+        const GenerateStats s50 = hloop.generate(
+            Prompt{.ids = div50k}, 2, Sampling{}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(s50.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(s50.reused_tokens, 49152);
+
+        const GenerateStats s_exact = hloop.generate(
+            Prompt{.ids = p64k}, 2, Sampling{}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(s_exact.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_CHECK(static_cast<int>(p64k.size()) - s_exact.reused_tokens <= 16);
+    }
 }
 
 class FakeHostRamStore final : public tier::Store {
