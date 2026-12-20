@@ -877,6 +877,43 @@ def test_dispatch_monotonicity_rules() -> None:
         ], f"ternary-bf16-shortcircuit: {by_rule}"
 
 
+def test_silent_skip_test_loop_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_skip_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "tests/l0/bad_skip.cpp",
+            "\n".join(
+                [
+                    "void t() {",
+                    "  for (auto& tc : cases) {",
+                    "    if (!kernels::dense::supports_block_gemm_120a(w, tc.m, f, p)) continue;",
+                    "  }",
+                    "  if (kernels::dense::supports_block_gemm_120a(w, 16, f, p)) {",
+                    "    run();",
+                    "  }",
+                    "  if (kernels::dense::supports_mx_mma(w, 2, f, p)) {",
+                    "    run_fast();",
+                    "  } else {",
+                    "    run_ref();",
+                    "  }",
+                    "  const bool expect_supported = f.has_block_scaled_mma;",
+                    "  SEPPIA_TEST_EQ(kernels::dense::supports_block_gemm_120a(w, 16, f, p), expect_supported);",
+                    "  if (!expect_supported) return;",
+                    "  if (!kernels::dense::supports_block_gemm_120a(w, 16, f, p)) continue;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        hits = [(f.file, f.line) for f in findings if f.rule == "silent-skip-test-loop"]
+        assert hits == [
+            ("tests/l0/bad_skip.cpp", 3),
+            ("tests/l0/bad_skip.cpp", 5),
+        ], f"unexpected silent-skip-test-loop hits: {hits}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -906,9 +943,10 @@ def main() -> int:
     test_model_leak_muse_and_shared_layers()
     test_model_subdir_hot_paths()
     test_dispatch_monotonicity_rules()
+    test_silent_skip_test_loop_rules()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (17/17)")
+    print("PASS test_perf_lint (18/18)")
     return 0
 
 

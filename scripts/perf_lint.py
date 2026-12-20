@@ -1657,6 +1657,85 @@ def scan_file(
     return out
 
 
+SILENT_SKIP_CONTINUE_RE = re.compile(
+    r"\bif\s*\(\s*!\s*[A-Za-z0-9_:]*supports_[A-Za-z0-9_]*\([^;{}]*\)\s*\)\s*(?:\{\s*)?continue\s*;"
+)
+SILENT_SKIP_L0_GUARD_RE = re.compile(
+    r"(?<!else\s)\bif\s*\(\s*(?:(?:seppia::)?(?:kernels|dense|moe|attn|head|nn|gdn|norm|rope)::)+supports_[A-Za-z0-9_]*\([^;{}]*\)\s*\)\s*\{"
+)
+EXPECT_SUPPORTED_ASSERT_RE = re.compile(
+    r"\b(?:expect_supported|SEPPIA_TEST_(?:EQ|CHECK)\s*\([^;\n]*supports_)"
+)
+
+
+def _matching_brace_end(text: str, open_pos: int) -> int:
+    depth = 1
+    i = open_pos + 1
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def find_silent_skip_test_loops(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
+    """Detect silent `if (!supports_*(...)) continue;` or unasserted `if (supports_*(...)) {` in tests/."""
+    if not rel.startswith("tests/"):
+        return []
+    mk_lines = masked.splitlines()
+    findings: list[Finding] = []
+    flagged_lines: set[int] = set()
+
+    def has_expect_nearby(line_no: int) -> bool:
+        lo = max(0, line_no - 7)
+        hi = min(len(mk_lines), line_no + 3)
+        return any(EXPECT_SUPPORTED_ASSERT_RE.search(mk_lines[j]) for j in range(lo, hi))
+
+    for m in SILENT_SKIP_CONTINUE_RE.finditer(masked):
+        ln = masked.count("\n", 0, m.start()) + 1
+        if is_allowed(raw_lines, ln - 1) or has_expect_nearby(ln):
+            continue
+        flagged_lines.add(ln)
+        findings.append(
+            Finding(
+                rel,
+                ln,
+                "silent-skip-test-loop",
+                "silent `if (!supports_*(...)) continue;` in tests/ without explicit per-case "
+                "`expect_supported` assertion (can hide unreachable dispatch regressions)",
+            )
+        )
+
+    if rel.startswith("tests/l0/"):
+        for m in SILENT_SKIP_L0_GUARD_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if ln in flagged_lines or is_allowed(raw_lines, ln - 1) or has_expect_nearby(ln):
+                continue
+            brace_pos = m.end() - 1
+            close_pos = _matching_brace_end(masked, brace_pos)
+            if close_pos >= 0:
+                after = masked[close_pos + 1 :].lstrip()
+                if after.startswith("else"):
+                    continue
+            flagged_lines.add(ln)
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "silent-skip-test-loop",
+                    "silent `if (supports_*(...)) { ... }` in tests/l0/ without `else` or explicit "
+                    "per-case `expect_supported` assertion",
+                )
+            )
+    return findings
+
+
 def _find_model_leak_line_hit(rel: str, ln: int, no_comment: str, is_text: bool, layer: str | None) -> Finding | None:
     if m := MODEL_PRED_LEAK_RE.search(no_comment):
         return Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in {layer}")
@@ -1849,6 +1928,15 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                         )
                     )
     findings.extend(find_family_tree_hazards(masked_by_file, raw_lines_by_file))
+    tests_root = root / "tests"
+    if tests_root.is_dir():
+        for path in sorted(tests_root.rglob("*")):
+            if path.suffix not in {".cpp", ".cu", ".h", ".cuh"} or not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            text = path.read_text(encoding="utf-8", errors="replace")
+            _, mk = strip_comments_and_mask(text)
+            findings.extend(find_silent_skip_test_loops(rel, mk, text.splitlines()))
     check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == ROOT)
     if check_stale:
         scanned_rels = {rel for _, rel in files}
