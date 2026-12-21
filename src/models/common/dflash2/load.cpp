@@ -92,17 +92,17 @@ const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
     throw std::runtime_error("dflash2: missing required tensor " + std::string(name));
 }
 
-std::optional<model::ModelOptNvfp4Names> detect_nvfp4_module(const checkpoint::Bundle& bundle,
-                                                             std::string_view weight_name) {
+std::optional<model::Nvfp4DenseNames> detect_nvfp4_module(const checkpoint::Bundle& bundle,
+                                                          std::string_view weight_name) {
     if (bundle.container() == weights::Container::gguf) return std::nullopt;
     constexpr std::string_view k_sfx = ".weight";
     if (!weight_name.ends_with(k_sfx)) return std::nullopt;
     const std::string_view stem = weight_name.substr(0, weight_name.size() - k_sfx.size());
-    if (auto m = model::detect_modelopt_nvfp4(bundle, stem)) return m;
+    if (auto m = model::detect_nvfp4_dense(bundle, stem)) return m;
     const std::string prefixed = "model." + std::string(stem);
-    if (auto m = model::detect_modelopt_nvfp4(bundle, prefixed)) return m;
+    if (auto m = model::detect_nvfp4_dense(bundle, prefixed)) return m;
     if (weight_name == "fc.weight") {
-        if (auto m = model::detect_modelopt_nvfp4(bundle, "encoder.fc")) return m;
+        if (auto m = model::detect_nvfp4_dense(bundle, "encoder.fc")) return m;
     }
     return std::nullopt;
 }
@@ -216,8 +216,9 @@ void read_f32_as_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::T
 }
 
 weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
-                                 const model::ModelOptNvfp4Names& names, int rows, int cols,
-                                 cuda::Heap& heap, cuda::Uploader& uploader, Stream stream) {
+                                 const model::Nvfp4DenseNames& names, int rows, int cols,
+                                 cuda::Heap& heap, cuda::Uploader& uploader, Stream stream,
+                                 bool allow_nvfp4_lt) {
     const checkpoint::TensorInfo& tw = bundle.require(names.weight);
     const checkpoint::TensorInfo& ts = bundle.require(names.weight_scale);
     const DenseSliceBytes slice = dense_slice_bytes(rows, cols, weights::DenseFormat::nvfp4);
@@ -225,9 +226,7 @@ weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
                  "dflash2: nvfp4 weight size mismatch for " + names.weight);
     SEPPIA_CHECK(ts.storage == weights::Storage::fp8_e4m3 && ts.bytes == slice.scale_bytes,
                  "dflash2: nvfp4 scale size mismatch for " + names.weight_scale);
-    const float global_scale = model::read_scalar_f32(bundle, names.weight_scale_2);
-    SEPPIA_CHECK(global_scale > 0.0f,
-                 "dflash2: nvfp4 weight_scale_2 must be positive for " + names.weight_scale_2);
+    const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle, names);
     void* w_dst = heap.alloc(slice.data_bytes, 256);
     void* s_dst = heap.alloc(slice.scale_bytes, 256);
     upload_raw_tensor(tw, w_dst, uploader, stream);
@@ -238,24 +237,34 @@ weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
     out.rows = rows;
     out.cols = cols;
     out.format = weights::DenseFormat::nvfp4;
-    out.global_scale = global_scale;
+    out.global_scale = scales.global_scale;
+    out.act_scale = scales.act_scale;
+    if (model::should_swizzle_nvfp4_dense(rows, cols, out.act_scale, out.nvfp4_act_mode,
+                                          allow_nvfp4_lt)) {
+        auto* swz = static_cast<uint8_t*>(
+            heap.alloc(seppia::kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols), 256));
+        seppia::kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(s_dst), rows,
+                                                           cols, swz, stream);
+        out.swizzled_scales = swz;
+    }
     return out;
 }
 
 std::optional<weights::Dense> try_load_stacked_nvfp4(
-    const checkpoint::Bundle& bundle, std::span<const model::ModelOptNvfp4Names> names_list,
+    const checkpoint::Bundle& bundle, std::span<const model::Nvfp4DenseNames> names_list,
     std::span<const int> row_counts, int cols, cuda::Heap& heap, cuda::Uploader& uploader,
-    Stream stream) {
+    Stream stream, bool allow_nvfp4_lt) {
     int total_rows = 0;
-    float ref_scale2 = 0.0f;
+    model::Nvfp4DenseScales ref{};
+    auto close_f32 = [](float a, float b) noexcept {
+        return std::fabs(a - b) <= 1e-7f * std::max(1.0f, std::fabs(b));
+    };
     for (std::size_t i = 0; i < names_list.size(); ++i) {
-        const float gs = model::read_scalar_f32(bundle, names_list[i].weight_scale_2);
-        SEPPIA_CHECK(gs > 0.0f,
-                     "dflash2: nvfp4 weight_scale_2 must be positive for " +
-                         names_list[i].weight_scale_2);
+        const model::Nvfp4DenseScales s = model::read_nvfp4_dense_scales(bundle, names_list[i]);
         if (i == 0) {
-            ref_scale2 = gs;
-        } else if (std::fabs(gs - ref_scale2) > 1e-7f * std::max(1.0f, std::fabs(ref_scale2))) {
+            ref = s;
+        } else if (!close_f32(s.global_scale, ref.global_scale) ||
+                   !close_f32(s.act_scale, ref.act_scale)) {
             return std::nullopt;
         }
         total_rows += row_counts[i];
@@ -287,7 +296,16 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
     out.rows = total_rows;
     out.cols = cols;
     out.format = weights::DenseFormat::nvfp4;
-    out.global_scale = ref_scale2;
+    out.global_scale = ref.global_scale;
+    out.act_scale = ref.act_scale;
+    if (model::should_swizzle_nvfp4_dense(total_rows, cols, out.act_scale, out.nvfp4_act_mode,
+                                          allow_nvfp4_lt)) {
+        auto* swz = static_cast<uint8_t*>(
+            heap.alloc(seppia::kernels::dense::nvfp4_swizzled_scale_bytes(total_rows, cols), 256));
+        seppia::kernels::dense::swizzle_nvfp4_scales_128x4(reinterpret_cast<const uint8_t*>(s_dst),
+                                                           total_rows, cols, swz, stream);
+        out.swizzled_scales = swz;
+    }
     return out;
 }
 
@@ -366,10 +384,10 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
 weights::Dense load_dense_matrix(const checkpoint::Bundle& bundle, std::string_view logical_name,
                                  int rows, int cols, weights::DenseFormat fallback_fmt,
                                  cuda::Heap& heap, cuda::DeviceBuffer& stage,
-                                 cuda::Uploader& uploader, Stream stream,
-                                 int int4_group_elems = 128) {
+                                 cuda::Uploader& uploader, Stream stream, int int4_group_elems = 128,
+                                 bool allow_nvfp4_lt = false) {
     if (const auto nv = detect_nvfp4_module(bundle, logical_name); nv.has_value()) {
-        return load_nvfp4_matrix(bundle, *nv, rows, cols, heap, uploader, stream);
+        return load_nvfp4_matrix(bundle, *nv, rows, cols, heap, uploader, stream, allow_nvfp4_lt);
     }
     const checkpoint::TensorInfo& ti = require_tensor(bundle, logical_name);
     const checkpoint::TensorInfo* entries[1] = {&ti};
@@ -808,9 +826,11 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         }
     } drain_guard{stream};
 
+    const bool allow_nvfp4_lt =
+        facts_.has_block_scaled_mma && seppia::kernels::blas::supports_nvfp4_gemm();
     fc_ = make_linear_desc(hidden, tap_cols, format_spec.fc, &facts_, &paths_);
     fc_.w = load_dense_matrix(bundle, "fc.weight", hidden, tap_cols, ctx_proj_fmt, heap_, stage,
-                              uploader, stream);
+                              uploader, stream, 128, allow_nvfp4_lt);
     hidden_norm_ = {
         load_bf16_tensor(bundle, require_tensor(bundle, "hidden_norm.weight"), {hidden}, heap_,
                          uploader, stream),
@@ -824,7 +844,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         make_linear_desc(cfg_.selector_rank, hidden, format_spec.selector_proj, &facts_, &paths_);
     selector_proj_.w =
         load_dense_matrix(bundle, "candidate_selector.hidden_projection.weight", cfg_.selector_rank,
-                          hidden, weight_format_, heap_, stage, uploader, stream);
+                          hidden, weight_format_, heap_, stage, uploader, stream, 128,
+                          allow_nvfp4_lt);
     const checkpoint::TensorInfo& pred_entry =
         require_tensor(bundle, "candidate_selector.predecessor_codebook");
     const checkpoint::TensorInfo& succ_entry =
@@ -920,10 +941,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const auto k_nv = detect_nvfp4_module(bundle, k_name);
         const auto v_nv = detect_nvfp4_module(bundle, v_name);
         if (q_nv.has_value() && k_nv.has_value() && v_nv.has_value()) {
-            const std::array<model::ModelOptNvfp4Names, 3> nv_parts = {*q_nv, *k_nv, *v_nv};
+            const std::array<model::Nvfp4DenseNames, 3> nv_parts = {*q_nv, *k_nv, *v_nv};
             if (auto stacked =
                     try_load_stacked_nvfp4(bundle, nv_parts, qkv_rows, hidden, heap_, uploader,
-                                           stream)) {
+                                           stream, allow_nvfp4_lt)) {
                 ly.qkv_proj = make_linear_desc(q_dim + 2 * kv_dim, hidden,
                                                weights::DenseFormat::nvfp4, &facts_, &paths_);
                 ly.qkv_proj.w = *stacked;
@@ -936,21 +957,21 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             } else {
                 if (!logged_nvfp4_mismatch) {
                     perf::state().note("dflash2_nvfp4_scale2_mismatch",
-                                       "nvfp4 Q/K/V weight_scale_2 differs; using split projections");
+                                       "nvfp4 Q/K/V scales differ; using split projections");
                     logged_nvfp4_mismatch = true;
                 }
                 ly.q_proj =
                     make_linear_desc(q_dim, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
                 ly.q_proj.w = load_nvfp4_matrix(bundle, *q_nv, q_dim, hidden, heap_, uploader,
-                                                stream);
+                                                stream, allow_nvfp4_lt);
                 ly.k_proj =
                     make_linear_desc(kv_dim, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
                 ly.k_proj.w = load_nvfp4_matrix(bundle, *k_nv, kv_dim, hidden, heap_, uploader,
-                                                stream);
+                                                stream, allow_nvfp4_lt);
                 ly.v_proj =
                     make_linear_desc(kv_dim, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
                 ly.v_proj.w = load_nvfp4_matrix(bundle, *v_nv, kv_dim, hidden, heap_, uploader,
-                                                stream);
+                                                stream, allow_nvfp4_lt);
             }
         } else {
             const checkpoint::TensorInfo& tq = require_tensor(bundle, q_name);
@@ -963,13 +984,13 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             if (mixed_quant) {
                 ly.q_proj = make_linear_desc(q_dim, hidden, ctx_proj_fmt, &facts_, &paths_);
                 ly.q_proj.w = load_dense_matrix(bundle, q_name, q_dim, hidden, ctx_proj_fmt, heap_,
-                                                stage, uploader, stream);
+                                                stage, uploader, stream, 128, allow_nvfp4_lt);
                 ly.k_proj = make_linear_desc(kv_dim, hidden, ctx_proj_fmt, &facts_, &paths_);
                 ly.k_proj.w = load_dense_matrix(bundle, k_name, kv_dim, hidden, ctx_proj_fmt, heap_,
-                                                stage, uploader, stream);
+                                                stage, uploader, stream, 128, allow_nvfp4_lt);
                 ly.v_proj = make_linear_desc(kv_dim, hidden, ctx_proj_fmt, &facts_, &paths_);
                 ly.v_proj.w = load_dense_matrix(bundle, v_name, kv_dim, hidden, ctx_proj_fmt, heap_,
-                                                stage, uploader, stream);
+                                                stage, uploader, stream, 128, allow_nvfp4_lt);
             } else {
                 const std::array<const checkpoint::TensorInfo*, 3> qkv_entries = {&tq, &tk, &tv};
                 ly.qkv_proj =
@@ -988,7 +1009,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         ly.o_proj = make_linear_desc(hidden, q_dim, format_spec.heavy, &facts_, &paths_,
                                      format_spec.heavy_group_elems);
         ly.o_proj.w = load_dense_matrix(bundle, pfx + "self_attn.o_proj.weight", hidden, q_dim,
-                                        float_heavy_fmt, heap_, stage, uploader, stream, heavy_grp);
+                                        float_heavy_fmt, heap_, stage, uploader, stream, heavy_grp,
+                                        allow_nvfp4_lt);
 
         const std::string gate_name = pfx + "mlp.gate_proj.weight";
         const std::string up_name = pfx + "mlp.up_proj.weight";
@@ -996,10 +1018,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const auto gate_nv = detect_nvfp4_module(bundle, gate_name);
         const auto up_nv = detect_nvfp4_module(bundle, up_name);
         if (gate_nv.has_value() && up_nv.has_value()) {
-            const std::array<model::ModelOptNvfp4Names, 2> nv_gu = {*gate_nv, *up_nv};
+            const std::array<model::Nvfp4DenseNames, 2> nv_gu = {*gate_nv, *up_nv};
             if (auto stacked =
                     try_load_stacked_nvfp4(bundle, nv_gu, gu_rows, hidden, heap_, uploader,
-                                           stream)) {
+                                           stream, allow_nvfp4_lt)) {
                 ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, weights::DenseFormat::nvfp4,
                                               &facts_, &paths_);
                 ly.mlp.fc1.w = *stacked;
@@ -1007,17 +1029,17 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 if (!logged_nvfp4_mismatch) {
                     perf::state().note(
                         "dflash2_nvfp4_scale2_mismatch",
-                        "nvfp4 gate/up weight_scale_2 differs; using split projections");
+                        "nvfp4 gate/up scales differ; using split projections");
                     logged_nvfp4_mismatch = true;
                 }
                 ly.mlp.fc1 =
                     make_linear_desc(inter, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
                 ly.mlp.fc1.w = load_nvfp4_matrix(bundle, *gate_nv, inter, hidden, heap_, uploader,
-                                                 stream);
+                                                 stream, allow_nvfp4_lt);
                 ly.mlp.up =
                     make_linear_desc(inter, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
                 ly.mlp.up.w = load_nvfp4_matrix(bundle, *up_nv, inter, hidden, heap_, uploader,
-                                                stream);
+                                                stream, allow_nvfp4_lt);
             }
         } else {
             const checkpoint::TensorInfo& tg = require_tensor(bundle, gate_name);
@@ -1029,11 +1051,13 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 ly.mlp.fc1 = make_linear_desc(inter, hidden, float_heavy_fmt, &facts_, &paths_,
                                               heavy_grp);
                 ly.mlp.fc1.w = load_dense_matrix(bundle, gate_name, inter, hidden, float_heavy_fmt,
-                                                 heap_, stage, uploader, stream, heavy_grp);
+                                                 heap_, stage, uploader, stream, heavy_grp,
+                                                 allow_nvfp4_lt);
                 ly.mlp.up = make_linear_desc(inter, hidden, float_heavy_fmt, &facts_, &paths_,
                                              heavy_grp);
                 ly.mlp.up.w = load_dense_matrix(bundle, up_name, inter, hidden, float_heavy_fmt,
-                                                heap_, stage, uploader, stream, heavy_grp);
+                                                heap_, stage, uploader, stream, heavy_grp,
+                                                allow_nvfp4_lt);
             } else {
                 const std::array<const checkpoint::TensorInfo*, 2> gu_entries = {&tg, &tu};
                 ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, format_spec.heavy, &facts_,
@@ -1047,7 +1071,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                       format_spec.heavy_group_elems);
         ly.mlp.fc2.w = load_dense_matrix(bundle, pfx + "mlp.down_proj.weight", hidden, inter,
                                          float_heavy_fmt, heap_, stage, uploader, stream,
-                                         heavy_grp);
+                                         heavy_grp, allow_nvfp4_lt);
         ly.mlp.act = nn::Activation::swiglu;
         ly.mlp.chunk_rows = k_ctx_chunk_rows;
 
@@ -1059,7 +1083,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 make_linear_desc(conv_proj_out, hidden, format_spec.conv_proj, &facts_, &paths_);
             ly.attn_conv_proj.w = load_dense_matrix(
                 bundle, pfx + "attention_conv.kernel_projection.weight", conv_proj_out, hidden,
-                weight_format_, heap_, stage, uploader, stream);
+                weight_format_, heap_, stage, uploader, stream, 128, allow_nvfp4_lt);
 
             ly.mlp_conv_base =
                 load_bf16_tensor(bundle, require_tensor(bundle, pfx + "mlp_conv.base_kernel"),
@@ -1068,7 +1092,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 make_linear_desc(conv_proj_out, hidden, format_spec.conv_proj, &facts_, &paths_);
             ly.mlp_conv_proj.w = load_dense_matrix(
                 bundle, pfx + "mlp_conv.kernel_projection.weight", conv_proj_out, hidden,
-                weight_format_, heap_, stage, uploader, stream);
+                weight_format_, heap_, stage, uploader, stream, 128, allow_nvfp4_lt);
         }
 
         const auto lu = static_cast<std::size_t>(l);

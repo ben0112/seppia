@@ -861,6 +861,181 @@ void test_detect_ct_nvfp4() {
     SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.4.mlp.e8m0_only").has_value());
 }
 
+void test_nvfp4_dense_scales_and_swizzle_policy() {
+    seppia::test::TempDir tmp("seppia_nvfp4_dense_scales");
+    auto as_bytes = [](const void* p, std::size_t n) {
+        return std::span<const std::byte>(static_cast<const std::byte*>(p), n);
+    };
+
+    const std::vector<uint8_t> codes(16 * 16, 0x21u);
+    const std::vector<uint8_t> scales(16 * 2, 0x38u);
+    constexpr float k_e2m1_max = 6.0f;
+    constexpr float k_e4m3_max = 448.0f;
+    constexpr float k_nvfp4_range = k_e2m1_max * k_e4m3_max;
+    const float mo_w2 = 0.000116257441f;
+    const float mo_in = 20.875f / k_nvfp4_range;
+    const float ct_w_gs = 1.0f / mo_w2;
+    const float ct_in_gs = k_nvfp4_range / 20.875f;
+    const float zero_f32 = 0.0f;
+    const float neg_f32 = -0.25f;
+    const float nan_f32 = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f32 = std::numeric_limits<float>::infinity();
+    const float two_f32[2] = {1.0f, 2.0f};
+    const uint8_t bad_in_u8 = 7u;
+
+    const std::vector<safetensors::WriteTensor> tensors = {
+        {"shared.gate.weight", weights::Storage::u8, {16, 16}, as_bytes(codes.data(), codes.size())},
+        {"shared.gate.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"shared.gate.weight_scale_2", weights::Storage::f32, {},
+         as_bytes(&mo_w2, sizeof(mo_w2))},
+        {"shared.gate.input_scale", weights::Storage::f32, {}, as_bytes(&mo_in, sizeof(mo_in))},
+
+        {"shared.no_in.weight", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"shared.no_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"shared.no_in.weight_scale_2", weights::Storage::f32, {1},
+         as_bytes(&mo_w2, sizeof(mo_w2))},
+
+        {"shared.zero_in.weight", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"shared.zero_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"shared.zero_in.weight_scale_2", weights::Storage::f32, {},
+         as_bytes(&mo_w2, sizeof(mo_w2))},
+        {"shared.zero_in.input_scale", weights::Storage::f32, {},
+         as_bytes(&zero_f32, sizeof(zero_f32))},
+
+        {"shared.u8_in.weight", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"shared.u8_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"shared.u8_in.weight_scale_2", weights::Storage::f32, {},
+         as_bytes(&mo_w2, sizeof(mo_w2))},
+        {"shared.u8_in.input_scale", weights::Storage::u8, {},
+         as_bytes(&bad_in_u8, sizeof(bad_in_u8))},
+
+        {"ct.with_in.weight_packed", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"ct.with_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"ct.with_in.weight_global_scale", weights::Storage::f32, {1},
+         as_bytes(&ct_w_gs, sizeof(ct_w_gs))},
+        {"ct.with_in.input_global_scale", weights::Storage::f32, {1},
+         as_bytes(&ct_in_gs, sizeof(ct_in_gs))},
+
+        {"ct.no_in.weight_packed", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"ct.no_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"ct.no_in.weight_global_scale", weights::Storage::f32, {1},
+         as_bytes(&ct_w_gs, sizeof(ct_w_gs))},
+
+        {"bad.zero_w2.weight", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"bad.zero_w2.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"bad.zero_w2.weight_scale_2", weights::Storage::f32, {},
+         as_bytes(&zero_f32, sizeof(zero_f32))},
+
+        {"bad.neg_in.weight", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"bad.neg_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"bad.neg_in.weight_scale_2", weights::Storage::f32, {}, as_bytes(&mo_w2, sizeof(mo_w2))},
+        {"bad.neg_in.input_scale", weights::Storage::f32, {}, as_bytes(&neg_f32, sizeof(neg_f32))},
+
+        {"bad.nan_in.weight", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"bad.nan_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"bad.nan_in.weight_scale_2", weights::Storage::f32, {}, as_bytes(&mo_w2, sizeof(mo_w2))},
+        {"bad.nan_in.input_scale", weights::Storage::f32, {}, as_bytes(&nan_f32, sizeof(nan_f32))},
+
+        {"bad.inf_in.weight", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"bad.inf_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"bad.inf_in.weight_scale_2", weights::Storage::f32, {}, as_bytes(&mo_w2, sizeof(mo_w2))},
+        {"bad.inf_in.input_scale", weights::Storage::f32, {}, as_bytes(&inf_f32, sizeof(inf_f32))},
+
+        {"bad.vec_in.weight", weights::Storage::u8, {16, 16},
+         as_bytes(codes.data(), codes.size())},
+        {"bad.vec_in.weight_scale", weights::Storage::fp8_e4m3, {16, 2},
+         as_bytes(scales.data(), scales.size())},
+        {"bad.vec_in.weight_scale_2", weights::Storage::f32, {}, as_bytes(&mo_w2, sizeof(mo_w2))},
+        {"bad.vec_in.input_scale", weights::Storage::f32, {2}, as_bytes(two_f32, sizeof(two_f32))},
+    };
+    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    checkpoint::Bundle bundle(tmp.path());
+
+    const auto mo = detect_nvfp4_dense(bundle, "shared.gate");
+    SEPPIA_TEST_CHECK(mo.has_value());
+    SEPPIA_TEST_CHECK(!mo->invert_global);
+    SEPPIA_TEST_EQ(mo->input_scale, std::string("shared.gate.input_scale"));
+    const Nvfp4DenseScales mo_s = read_nvfp4_dense_scales(bundle, *mo);
+    SEPPIA_TEST_NEAR(mo_s.global_scale, mo_w2, 1e-10f);
+    SEPPIA_TEST_NEAR(mo_s.act_scale, mo_in, 1e-10f);
+
+    const float blk_amax = 20.875f;
+    const float inv_act_scale = 1.0f / mo_s.act_scale;
+    const float raw_sc = (blk_amax * inv_act_scale) * (1.0f / k_e2m1_max);
+    SEPPIA_TEST_NEAR(raw_sc, k_e4m3_max, 1e-4f);
+    const float x_val = 20.875f;
+    const float w_val = 0.3125f;
+    const float q_x = x_val * (inv_act_scale / raw_sc);
+    const float sw = (w_val / mo_s.global_scale) / k_e2m1_max;
+    const float q_w = w_val / (sw * mo_s.global_scale);
+    const float y_lt = (mo_s.global_scale * mo_s.act_scale) * (q_x * raw_sc) * (q_w * sw);
+    SEPPIA_TEST_NEAR(y_lt, x_val * w_val, 1e-4f);
+
+    const auto mo_no_in = detect_nvfp4_dense(bundle, "shared.no_in");
+    SEPPIA_TEST_CHECK(mo_no_in.has_value());
+    SEPPIA_TEST_CHECK(mo_no_in->input_scale.empty());
+    const Nvfp4DenseScales no_in_s = read_nvfp4_dense_scales(bundle, *mo_no_in);
+    SEPPIA_TEST_NEAR(no_in_s.global_scale, mo_w2, 1e-10f);
+    SEPPIA_TEST_EQ(no_in_s.act_scale, 0.0f);
+
+    const auto mo_zero_in = detect_nvfp4_dense(bundle, "shared.zero_in");
+    SEPPIA_TEST_CHECK(mo_zero_in.has_value());
+    SEPPIA_TEST_EQ(read_nvfp4_dense_scales(bundle, *mo_zero_in).act_scale, 0.0f);
+
+    const auto mo_u8_in = detect_nvfp4_dense(bundle, "shared.u8_in");
+    SEPPIA_TEST_CHECK(mo_u8_in.has_value());
+    SEPPIA_TEST_CHECK(mo_u8_in->input_scale.empty());
+    SEPPIA_TEST_EQ(read_nvfp4_dense_scales(bundle, *mo_u8_in).act_scale, 0.0f);
+
+    const auto ct = detect_nvfp4_dense(bundle, "ct.with_in");
+    SEPPIA_TEST_CHECK(ct.has_value());
+    SEPPIA_TEST_CHECK(ct->invert_global);
+    SEPPIA_TEST_EQ(ct->input_scale, std::string("ct.with_in.input_global_scale"));
+    const Nvfp4DenseScales ct_s = read_nvfp4_dense_scales(bundle, *ct);
+    SEPPIA_TEST_NEAR(ct_s.global_scale, mo_w2, 1e-8f);
+    SEPPIA_TEST_NEAR(ct_s.act_scale, mo_in, 1e-8f);
+
+    const auto ct_no_in = detect_nvfp4_dense(bundle, "ct.no_in");
+    SEPPIA_TEST_CHECK(ct_no_in.has_value());
+    SEPPIA_TEST_CHECK(ct_no_in->input_scale.empty());
+    SEPPIA_TEST_EQ(read_nvfp4_dense_scales(bundle, *ct_no_in).act_scale, 0.0f);
+
+    for (const char* bad_prefix :
+         {"bad.zero_w2", "bad.neg_in", "bad.nan_in", "bad.inf_in", "bad.vec_in"}) {
+        const auto bad = detect_nvfp4_dense(bundle, bad_prefix);
+        SEPPIA_TEST_CHECK(bad.has_value());
+        SEPPIA_TEST_THROWS((void)read_nvfp4_dense_scales(bundle, *bad);, std::runtime_error);
+    }
+
+    using Mode = weights::Nvfp4ActMode;
+    SEPPIA_TEST_CHECK(should_swizzle_nvfp4_dense(512, 2048, mo_in, Mode::auto_pick, true));
+    SEPPIA_TEST_CHECK(should_swizzle_nvfp4_dense(2048, 512, mo_in, Mode::auto_pick, true));
+    SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 2048, mo_in, Mode::auto_pick, false));
+    SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 2048, 0.0f, Mode::auto_pick, true));
+    SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 2048, mo_in, Mode::a16_only, true));
+    SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(24, 2048, mo_in, Mode::auto_pick, true));
+    SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 16, mo_in, Mode::auto_pick, true));
+}
+
 void test_error_paths() {
     uint8_t buf[64]{};
     float out[64]{};
@@ -924,6 +1099,7 @@ int main() {
         test_modelopt_nvfp4_planes_and_detection();
         test_modelopt_nvfp4_pack_roundtrip();
         test_detect_ct_nvfp4();
+        test_nvfp4_dense_scales_and_swizzle_policy();
         test_dequant_q4_0();
         test_dequant_q4_1();
         test_dequant_q5_0();
