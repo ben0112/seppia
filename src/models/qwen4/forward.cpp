@@ -3791,8 +3791,6 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         for (const PrefillEncodedImage& ei : encoded_imgs) {
             img_spans.push_back({ei.begin, ei.end, ei.emb.data()});
         }
-    } else if (req.start_pos == 0) {
-        state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] = 0;
     }
 
     std::vector<int32_t> all_sanitized;

@@ -271,31 +271,33 @@ struct MropePositions {
 
 inline MropePositions build_mrope_positions(int start_pos, int total_tokens, int64_t prev_delta,
                                             std::span<const MropeImageSpan> images) {
+    if (total_tokens <= 0) return MropePositions{std::max(0, start_pos), prev_delta, {}};
     const int full_len = start_pos + total_tokens;
     const bool incremental =
-        (start_pos > 0 && !images.empty() && images[0].token_pos >= start_pos);
+        (start_pos > 0 && (images.empty() || images[0].token_pos >= start_pos));
     const int base_pos = incremental ? start_pos : 0;
     int p = incremental ? static_cast<int>(static_cast<int64_t>(start_pos) + prev_delta) : 0;
     MropePositions out{};
     out.base_pos = base_pos;
     out.thw.resize(static_cast<std::size_t>(full_len - base_pos) * 3u);
     std::size_t img_idx = 0;
-    for (int c_pos = base_pos; c_pos < full_len;) {
-        if (img_idx < images.size() && c_pos == images[img_idx].token_pos) {
-            const MropeImageSpan& im = images[img_idx++];
-            const int n_im = im.grid_h * im.grid_w;
-            for (int j = 0; j < n_im && c_pos + j < full_len; ++j) {
-                const std::size_t off = static_cast<std::size_t>(c_pos + j - base_pos) * 3u;
-                out.thw[off + 0] = p;
-                out.thw[off + 1] = p + j / im.grid_w;
-                out.thw[off + 2] = p + j % im.grid_w;
+    for (int pos = base_pos; pos < full_len;) {
+        if (img_idx < images.size() && pos == images[img_idx].token_pos) {
+            const MropeImageSpan& image = images[img_idx++];
+            if (image.grid_h <= 0 || image.grid_w <= 0) continue;
+            const int image_tokens = image.grid_h * image.grid_w;
+            for (int j = 0; j < image_tokens && pos + j < full_len; ++j) {
+                const std::size_t offset = static_cast<std::size_t>(pos + j - base_pos) * 3u;
+                out.thw[offset + 0] = p;
+                out.thw[offset + 1] = p + j / image.grid_w;
+                out.thw[offset + 2] = p + j % image.grid_w;
             }
-            c_pos += n_im;
-            p += std::max(im.grid_w, im.grid_h);
+            pos += image_tokens;
+            p += std::max(image.grid_w, image.grid_h);
         } else {
-            const std::size_t off = static_cast<std::size_t>(c_pos - base_pos) * 3u;
-            out.thw[off + 0] = out.thw[off + 1] = out.thw[off + 2] = p++;
-            ++c_pos;
+            const std::size_t offset = static_cast<std::size_t>(pos - base_pos) * 3u;
+            out.thw[offset + 0] = out.thw[offset + 1] = out.thw[offset + 2] = p++;
+            ++pos;
         }
     }
     out.rope_pos_delta = static_cast<int64_t>(p) - static_cast<int64_t>(full_len);

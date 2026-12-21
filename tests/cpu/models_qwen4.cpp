@@ -1468,11 +1468,18 @@ void test_mrope_positions_and_incremental_delta() {
     SEPPIA_TEST_EQ(turn2.rope_pos_delta, single.rope_pos_delta);
     SEPPIA_TEST_EQ(turn2.thw.size(), std::size_t{320 - 96} * 3u);
     for (int pos = 96; pos < 320; ++pos) {
-        for (int axis = 0; axis < 3; ++axis) {
+        for (std::size_t axis = 0; axis < 3u; ++axis) {
             SEPPIA_TEST_EQ(turn2.thw[static_cast<std::size_t>(pos - 96) * 3u + axis],
                            single.thw[static_cast<std::size_t>(pos) * 3u + axis]);
         }
     }
+
+    const q4::MropePositions text_followup =
+        q4::build_mrope_positions(96, 24, turn1.rope_pos_delta, {});
+    SEPPIA_TEST_EQ(text_followup.base_pos, 96);
+    SEPPIA_TEST_EQ(text_followup.rope_pos_delta, turn1.rope_pos_delta);
+    SEPPIA_TEST_EQ(text_followup.thw.size(), std::size_t{24} * 3u);
+    SEPPIA_TEST_EQ(text_followup.thw[0], 40);
 
     const q4::MropePositions full_list_resumed =
         q4::build_mrope_positions(96, 320 - 96, 0, both_imgs);
