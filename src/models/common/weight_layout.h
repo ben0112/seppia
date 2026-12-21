@@ -203,6 +203,20 @@ inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view 
     return vals[0];
 }
 
+inline float read_nvfp4_input_scale(const checkpoint::Bundle& bundle, std::string_view name,
+                                    bool invert_global) {
+    if (name.empty()) return 0.0f;
+    const float raw_in = read_scalar_f32(bundle, name);
+    SEPPIA_CHECK(raw_in >= 0.0f,
+                 "weight_layout: nvfp4 input scale must be >= 0: " + std::string(name));
+    if (raw_in == 0.0f) return 0.0f;
+    const float decoded = decode_nvfp4_scale(raw_in, invert_global);
+    SEPPIA_CHECK(std::isfinite(decoded) && decoded > 0.0f && std::isfinite(1.0f / decoded),
+                 "weight_layout: nvfp4 decoded input scale must be finite and invertible: " +
+                     std::string(name));
+    return decoded;
+}
+
 inline Nvfp4DenseScales read_nvfp4_dense_scales(const checkpoint::Bundle& bundle,
                                                 const Nvfp4DenseNames& names) {
     const float raw_w = read_scalar_f32(bundle, names.weight_global_scale);
@@ -213,18 +227,7 @@ inline Nvfp4DenseScales read_nvfp4_dense_scales(const checkpoint::Bundle& bundle
     SEPPIA_CHECK(std::isfinite(out.global_scale) && out.global_scale > 0.0f,
                  "weight_layout: nvfp4 decoded global scale must be finite and > 0: " +
                      names.weight_global_scale);
-    if (!names.input_scale.empty()) {
-        const float raw_in = read_scalar_f32(bundle, names.input_scale);
-        SEPPIA_CHECK(raw_in >= 0.0f,
-                     "weight_layout: nvfp4 input scale must be >= 0: " + names.input_scale);
-        if (raw_in > 0.0f) {
-            const float decoded = decode_nvfp4_scale(raw_in, names.invert_global);
-            SEPPIA_CHECK(std::isfinite(decoded) && decoded > 0.0f,
-                         "weight_layout: nvfp4 decoded input scale must be finite and > 0: " +
-                             names.input_scale);
-            out.act_scale = decoded;
-        }
-    }
+    out.act_scale = read_nvfp4_input_scale(bundle, names.input_scale, names.invert_global);
     return out;
 }
 

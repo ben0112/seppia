@@ -1009,30 +1009,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
 
     nn::Ctx c = nn::Ctx::measure();
     run_draft_graph(dv, c);
-    std::size_t peak = c.total_bytes();
-    const bool has_nvfp4 = qkv_fmt == weights::DenseFormat::nvfp4 ||
-                           heavy_fmt == weights::DenseFormat::nvfp4 ||
-                           conv_fmt == weights::DenseFormat::nvfp4 ||
-                           sel_fmt == weights::DenseFormat::nvfp4;
-    if (has_nvfp4) {
-        auto enable_nvfp4_act = [](nn::Linear& lin) noexcept {
-            if (lin.w.format == weights::DenseFormat::nvfp4) lin.w.act_scale = 1.0f;
-        };
-        enable_nvfp4_act(dv.selector_proj);
-        for (LayerWeights& ly : layers) {
-            enable_nvfp4_act(ly.qkv_proj);
-            enable_nvfp4_act(ly.kv_proj);
-            enable_nvfp4_act(ly.o_proj);
-            enable_nvfp4_act(ly.mlp.fc1);
-            enable_nvfp4_act(ly.mlp.fc2);
-            enable_nvfp4_act(ly.attn_conv_proj);
-            enable_nvfp4_act(ly.mlp_conv_proj);
-        }
-        nn::Ctx c_lt = nn::Ctx::measure();
-        run_draft_graph(dv, c_lt);
-        peak = std::max(peak, c_lt.total_bytes());
-    }
-    return peak;
+    return c.total_bytes();
 }
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
@@ -1061,18 +1038,7 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
     nn::Ctx c = nn::Ctx::measure();
     run_commit_graph(cv, c, nullptr, max_chunk_rows, nullptr, 0, nullptr, 0,
                      [](int, BatchCommitRings&) {});
-    std::size_t peak = c.total_bytes();
-    if (fc_fmt == weights::DenseFormat::nvfp4 || kv_fmt == weights::DenseFormat::nvfp4) {
-        if (cv.fc.w.format == weights::DenseFormat::nvfp4) cv.fc.w.act_scale = 1.0f;
-        for (LayerWeights& ly : layers) {
-            if (ly.kv_proj.w.format == weights::DenseFormat::nvfp4) ly.kv_proj.w.act_scale = 1.0f;
-        }
-        nn::Ctx c_lt = nn::Ctx::measure();
-        run_commit_graph(cv, c_lt, nullptr, max_chunk_rows, nullptr, 0, nullptr, 0,
-                         [](int, BatchCommitRings&) {});
-        peak = std::max(peak, c_lt.total_bytes());
-    }
-    return peak;
+    return c.total_bytes();
 }
 
 int DFlash2::last_tap_layer() const noexcept {

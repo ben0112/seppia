@@ -304,15 +304,16 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
         if (!slot.input_scale.empty()) {
             const checkpoint::TensorInfo* in_ti = b.find(slot.input_scale);
             if (in_ti != nullptr && weights::is_float_storage(in_ti->storage)) {
-                const float raw_in = model::read_scalar_f32(b, slot.input_scale);
-                SEPPIA_CHECK(raw_in >= 0.0f,
-                             "deepseek::load: nvfp4 input_scale must be >= 0: " + slot.input_scale);
-                d.act_scale = raw_in;
+                d.act_scale = model::read_nvfp4_input_scale(b, slot.input_scale, false);
             }
         }
-        if (d.scales != nullptr &&
+        if (d.scales != nullptr && sc_ti != nullptr &&
             model::should_swizzle_nvfp4_dense(rows, cols, d.act_scale, d.nvfp4_act_mode,
                                               allow_nvfp4_swizzle)) {
+            const std::size_t expect_s =
+                static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
+            SEPPIA_CHECK(sc_ti->bytes == expect_s,
+                         "deepseek::load: nvfp4 scale size mismatch for " + sc_ti->name);
             const std::size_t swz_bytes = kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols);
             out.gpu_bufs.emplace_back(swz_bytes);
             auto* swz = static_cast<uint8_t*>(out.gpu_bufs.back().data());
