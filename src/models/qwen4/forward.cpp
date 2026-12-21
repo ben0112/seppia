@@ -736,10 +736,11 @@ bool qsa_run_solo_seal_wide(nn::Ctx& c, const State& st, const LayerWeights& lw,
                             __nv_bfloat16* k_idx, __nv_bfloat16* attn_out, int32_t* q8_qs,
                             float* q8_ds) {
     const bool use_sparse = any_sparse && d.top_blocks > 0;
-    auto sel_blocks = use_sparse ? c.alloc<int32_t>(tokens, d.top_blocks) : nn::Tensor<int32_t>{};
-    auto sel_ws = use_sparse ? c.alloc_ws(kernels::attn::qsa_index_select_slots_scratch_bytes(
-                                   tokens, st.max_qsa_blocks))
-                             : nn::Workspace{};
+    const bool alloc_sel = (any_sparse || c.is_measuring()) && d.top_blocks > 0;
+    auto sel_blocks = alloc_sel ? c.alloc<int32_t>(tokens, d.top_blocks) : nn::Tensor<int32_t>{};
+    auto sel_ws = alloc_sel ? c.alloc_ws(kernels::attn::qsa_index_select_scratch_bytes(
+                                  tokens, st.max_qsa_blocks))
+                            : nn::Workspace{};
     auto dec_ws = c.alloc_ws(kernels::attn::gqa_decode_paged_scratch_bytes(tokens, shape));
     if (c.is_measuring()) return false;
 
@@ -765,15 +766,9 @@ bool qsa_run_solo_seal_wide(nn::Ctx& c, const State& st, const LayerWeights& lw,
          .win_slot_stride_bytes = st.win_slot_stride, .seal_kv_stash = seal_stash, .shape = shape},
         c.stream);
     if (use_sparse) {
-        kernels::attn::qsa_index_select_slots(
-            {.q_idx = q_idx, .k_pool_fp8 = st.qsa_k_pool[full_idx],
-             .block_tables = st.dev_block_tables, .max_pages_per_slot = st.max_pages_per_slot,
-             .slots_dev = st.dev_flush_gdn_slots, .bucket_slots = 1, .max_rows = tokens,
-             .q_heads = d.idx_q_heads, .head_dim = d.idx_hd, .compress_ratio = d.idx_ratio,
-             .budget_tokens = d.idx_budget, .max_blocks = st.max_qsa_blocks,
-             .read_only_verify = true, .scratch = sel_ws.data, .scratch_bytes = sel_ws.bytes,
-             .selected_blocks = sel_blocks.data, .selected_counts = nullptr, .sort_output = false},
-            c.stream);
+        qsa_select_blocks(st, d, full_idx, q_idx, tokens, pos0, pos_dev, st.max_qsa_blocks,
+                          sel_ws, sel_blocks.data, nullptr, true, false, st.dev_block_tables,
+                          c.stream);
     }
     return kernels::attn::gqa_decode_paged(
         {.q = q, .gate = gate_ptr, .gate_head_stride = gate_hs, .gate_row_stride = gate_rs,
