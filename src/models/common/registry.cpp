@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <mutex>
@@ -210,6 +211,91 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         if (def->default_config != nullptr) out.config = def->default_config();
     }
     return out;
+}
+
+std::optional<std::filesystem::path> discover_sidecar_drafter(
+    ArchFamily family, const std::filesystem::path& model_path) {
+    namespace fs = std::filesystem;
+    if (model_path.empty()) return std::nullopt;
+    const Family* fam = find_family(family);
+    if (fam == nullptr || fam->drafter_for_path == nullptr) return std::nullopt;
+
+    fs::path resolved = model_path;
+    try {
+        resolved = checkpoint::resolve_model_path(model_path);
+    } catch (...) {
+    }
+    std::error_code ec;
+    fs::path abs = fs::weakly_canonical(resolved, ec);
+    if (ec || abs.empty()) {
+        ec.clear();
+        abs = fs::absolute(resolved, ec).lexically_normal();
+    }
+    const bool is_file = fs::is_regular_file(abs, ec);
+    ec.clear();
+    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
+    ec.clear();
+    if (dir.empty()) dir = fs::current_path(ec);
+    if (dir.empty()) return std::nullopt;
+
+    auto scan_dir = [&](const fs::path& root) -> std::optional<fs::path> {
+        if (root.empty()) return std::nullopt;
+        std::error_code dir_ec;
+        if (!fs::is_directory(root, dir_ec) || dir_ec) return std::nullopt;
+        std::vector<fs::path> matches;
+        for (fs::directory_iterator it(root, dir_ec), end; !dir_ec && it != end;
+             it.increment(dir_ec)) {
+            std::error_code f_ec;
+            const bool entry_file = it->is_regular_file(f_ec) && !f_ec;
+            f_ec.clear();
+            const bool entry_dir = !entry_file && it->is_directory(f_ec) && !f_ec;
+            if (!entry_file && !entry_dir) continue;
+            const fs::path cand = it->path();
+            if (is_file && entry_file) {
+                std::error_code eq_ec;
+                if (cand == abs || (fs::equivalent(cand, abs, eq_ec) && !eq_ec)) continue;
+            }
+            const std::string fname = parse::ascii_lower(os::path_utf8(cand.filename()));
+            if (entry_file) {
+                if (!fname.ends_with(".gguf")) continue;
+                const bool is_mtp_name =
+                    fname == "mtp.gguf" || fname.starts_with("mtp-") ||
+                    fname.starts_with("mtp_") || fname.ends_with("-mtp.gguf") ||
+                    fname.ends_with("_mtp.gguf");
+                if (!is_mtp_name) continue;
+                matches.push_back(cand);
+            } else if (fname == "mtp") {
+                matches.push_back(cand);
+            }
+        }
+        auto rank = [](const fs::path& p) {
+            const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
+            if (low.find("bf16") != std::string::npos) return 0;
+            if (low.find("f16") != std::string::npos) return 1;
+            if (low.find("q8_0") != std::string::npos) return 2;
+            if (low.find("f32") != std::string::npos) return 3;
+            return 4;
+        };
+        std::sort(matches.begin(), matches.end(), [&](const fs::path& a, const fs::path& b) {
+            const int ra = rank(a);
+            const int rb = rank(b);
+            return ra != rb ? (ra < rb)
+                            : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
+        });
+        for (const fs::path& cand : matches) {
+            const draft::Kind kind = fam->drafter_for_path(cand);
+            if (kind != draft::Kind::none && kind != draft::Kind::dflash2) {
+                return cand;
+            }
+        }
+        return std::nullopt;
+    };
+
+    if (auto found = scan_dir(dir)) return found;
+    if (dir.has_parent_path() && dir.parent_path() != dir) {
+        if (auto found = scan_dir(dir.parent_path())) return found;
+    }
+    return std::nullopt;
 }
 
 gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {

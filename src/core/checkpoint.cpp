@@ -50,6 +50,9 @@ bool is_non_part1_pack_stem(const std::filesystem::path& path) {
 
 bool is_sidecar_gguf(std::string_view lower_filename) noexcept {
     return lower_filename.starts_with("mmproj") || lower_filename.starts_with("dspark") ||
+           lower_filename.starts_with("dflash-") || lower_filename == "mtp.gguf" ||
+           lower_filename.starts_with("mtp-") || lower_filename.starts_with("mtp_") ||
+           lower_filename.ends_with("-mtp.gguf") || lower_filename.ends_with("_mtp.gguf") ||
            lower_filename == "ple.gguf" || lower_filename.starts_with("ple-") ||
            lower_filename.starts_with("ple_");
 }
