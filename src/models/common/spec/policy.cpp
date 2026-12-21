@@ -263,10 +263,6 @@ int DraftPolicy::chance_bin(float prob) noexcept {
     return bin;
 }
 
-double DraftPolicy::chance_rate(float prob) const noexcept {
-    return chain_chance_rate(0, prob);
-}
-
 double DraftPolicy::chain_chance_rate(int depth, float prob) const noexcept {
     const float clamped_f = std::isfinite(prob) ? std::clamp(prob, 0.0f, 1.0f) : 0.0f;
     const std::size_t bucket = (depth > 0) ? 1u : 0u;
@@ -506,7 +502,7 @@ bool DraftPolicy::should_continue_chain(int cur_depth, int max_depth, int cur_ve
                                         int next_verify_rows, double exp_tokens, double run_prob,
                                         double spent_draft_ms, bool deterministic) const noexcept {
     if (cur_depth <= 0 || cur_depth >= max_depth || !std::isfinite(exp_tokens) ||
-        !std::isfinite(run_prob) || run_prob < 0.05) {
+        exp_tokens <= 0.0 || !std::isfinite(run_prob) || run_prob < 0.05) {
         return false;
     }
     double c_cur = 0.0;
@@ -549,11 +545,6 @@ void DraftPolicy::observe_cost(int rows, double round_ms) noexcept {
     base_cost_[idx] = (1.0 - weight) * cur_base + weight * (round_ms / scale_ms_);
     base_samples_[idx] += 1.0;
     seen_round_[idx] = round_count_;
-}
-
-void DraftPolicy::observe_chances(std::span<const float> step_probs,
-                                  int accepted_drafts) noexcept {
-    observe_chain(step_probs, accepted_drafts, 0.0);
 }
 
 void DraftPolicy::observe_chain(std::span<const float> step_probs, int accepted_drafts,

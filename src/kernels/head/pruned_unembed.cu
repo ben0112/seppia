@@ -1717,8 +1717,12 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
             if (m < m_count) {
                 const float dlt = delta_s[m];
                 const int32_t sq = sum_q_s[m];
-                const float mu_h = EmitProb ? mu_h_s[m] : 0.0f;
-                LseState* ls = EmitProb ? &lse[EmitProb ? grp : 0] : nullptr;
+                float mu_h = 0.0f;
+                LseState* ls = nullptr;
+                if constexpr (EmitProb) {
+                    mu_h = mu_h_s[m];
+                    ls = &lse[grp];
+                }
                 if (la) {
                     finish_pass1_m_row_s8<EmitProb>(
                         ra, m, rows, m01a, a2a, c0[grp][0], c0[grp][1], c1[grp][0], c1[grp][1],

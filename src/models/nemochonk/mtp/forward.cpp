@@ -59,12 +59,6 @@ void MtpDrafter::set_active_steps(int steps) noexcept {
     active_steps_ = std::clamp(steps, 0, max_steps_);
 }
 
-bool MtpDrafter::is_per_step_gated(float temperature) const noexcept {
-    if (active_steps_ <= 1 || temperature > 0.0f) return false;
-    if (min_confidence_explicit_ && min_confidence_ > 0.0f) return true;
-    return policy_ != nullptr && rt_.state().pruned_unembed.ready;
-}
-
 void MtpDrafter::sync_last_hidden(const uint16_t* h_dev, int token_pos, int32_t token_id,
                                   Stream stream) {
     last_propose_kv_pos_ = -1;
@@ -629,6 +623,12 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
             const auto step_t0 = std::chrono::steady_clock::now();
             const __nv_bfloat16* h_in = (d == 0) ? dev_last_h_ : dev_step_h_[d & 1];
             __nv_bfloat16* h_out = dev_step_h_[(d + 1) & 1];
+            auto emit_step = [&](nn::Ctx& c) {
+                emit_single_step(c, dev_step_tok_, h_in, 1, base_kv_pos + d, dev_step_pos_, false,
+                                 sparse, h_out, has_pruned ? nullptr : dev_logits_,
+                                 dev_step_tok_out_, has_pruned, step_head, dsa_horizon,
+                                 dev_step_prob_);
+            };
             if (use_step_graph) {
                 StepGraphKey key{};
                 key.bucket_rows = 1;
@@ -641,19 +641,11 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                             static_cast<uint16_t>(k_step_mtp_early_stop) | shortlist_flag;
                 key.mtp_steps = (d == 0) ? uint8_t{0} : static_cast<uint8_t>(1 + (d & 1));
                 key.dsa_horizon_bucket = h_bucket;
-                rt_.run_or_replay_step(key, [&](nn::Ctx& c) {
-                    emit_single_step(c, dev_step_tok_, h_in, 1, base_kv_pos + d, dev_step_pos_,
-                                     false, sparse, h_out, has_pruned ? nullptr : dev_logits_,
-                                     dev_step_tok_out_, has_pruned, step_head, dsa_horizon,
-                                     dev_step_prob_);
-                });
+                rt_.run_or_replay_step(key, emit_step);
             } else {
                 nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                           rt_.state().decode_scratch.capacity_bytes(), stream);
-                emit_single_step(c, dev_step_tok_, h_in, 1, base_kv_pos + d, dev_step_pos_, false,
-                                 sparse, h_out, has_pruned ? nullptr : dev_logits_,
-                                 dev_step_tok_out_, has_pruned, step_head, dsa_horizon,
-                                 dev_step_prob_);
+                emit_step(c);
             }
             CUDA_CHECK(cudaMemcpyAsync(host_step_out_, dev_step_out_, sizeof(StepOutHost),
                                        cudaMemcpyDeviceToHost, stream));

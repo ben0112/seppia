@@ -104,7 +104,6 @@ class DraftPolicy {
     void reset() noexcept;
 
     double cost_ms(int rows) const noexcept;
-    double chance_rate(float prob) const noexcept;
     double chain_chance_rate(int depth, float prob) const noexcept;
     double best_chained_rate() const noexcept;
     bool is_unmeasured(int rows) const noexcept;
@@ -124,7 +123,6 @@ class DraftPolicy {
                                double spent_draft_ms, bool deterministic = false) const noexcept;
 
     void observe_cost(int rows, double round_ms) noexcept;
-    void observe_chances(std::span<const float> step_probs, int accepted_drafts) noexcept;
     void observe_chain(std::span<const float> step_probs, int accepted_drafts,
                        double draft_step_ms) noexcept;
     void observe_batch_tree_accept(int tree_nodes, double mean_accepted_drafts_per_slot) noexcept;

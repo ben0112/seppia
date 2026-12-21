@@ -784,7 +784,6 @@ void test_draft_policy_chain_calibration_and_sunk_cost() {
     const double init_d0 = p.chain_chance_rate(0, 0.85f);
     const double init_d1 = p.chain_chance_rate(1, 0.85f);
     const double init_best = p.best_chained_rate();
-    SEPPIA_TEST_NEAR(p.chance_rate(0.85f), init_d0, 1e-12);
     SEPPIA_TEST_NEAR(init_d0, static_cast<double>(0.85f), 1e-12);
     SEPPIA_TEST_NEAR(init_d1, static_cast<double>(0.85f), 1e-12);
     SEPPIA_TEST_CHECK(init_best > 0.95 && init_best <= 1.0);
@@ -841,6 +840,8 @@ void test_draft_policy_chain_calibration_and_sunk_cost() {
     SEPPIA_TEST_CHECK(!sunk.should_continue_chain(0, 6, 1, 2, 2.0, 0.9, 0.0, false));
     SEPPIA_TEST_CHECK(!sunk.should_continue_chain(6, 6, 7, 8, 5.0, 0.9, 0.0, false));
     SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, nan_d, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 0.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, -1.0, 0.9, 0.0, false));
     SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.0, nan_d, 0.0, false));
     SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.0, 0.04, 0.0, false));
 

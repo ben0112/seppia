@@ -101,14 +101,10 @@ class MtpDrafter final : public draft::Drafter {
                                         static_cast<std::size_t>(last_step_prob_count_));
     }
     double last_draft_step_ms() const noexcept { return last_draft_step_ms_; }
-    bool is_per_step_gated(float temperature) const noexcept;
     void set_active_steps(int steps) noexcept;
     int active_steps() const noexcept { return active_steps_; }
     int initial_steps() const noexcept { return initial_steps_; }
     bool max_tokens_explicit() const noexcept { return max_tokens_explicit_; }
-    bool early_stop_enabled() const noexcept {
-        return min_confidence_explicit_ && min_confidence_ > 0.0f;
-    }
     int kv_pos() const noexcept { return kv_pos_; }
     bool shortlist_escalated_128k() const noexcept { return shortlist_escalated_128k_; }
     void observe_shortlist_tokens(std::span<const int32_t> tokens) noexcept;
