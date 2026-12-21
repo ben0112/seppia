@@ -754,6 +754,46 @@ void test_mtp_step_graph_no_slot_overwrite(const GpuContext& gpu) {
                            graph_toks[static_cast<std::size_t>(d)]);
         }
     }
+
+    draft::DraftPolicy pol(false);
+    SEPPIA_TEST_CHECK(!pol.should_continue_chain(1, 1, 2, 3, 1.99, 0.99, 0.0, false));
+    SEPPIA_TEST_CHECK(!pol.should_continue_chain(1, 1, 2, 3, 1.99, 0.99, 0.0, true));
+
+    nc::StepGraphKey k_steps1{};
+    k_steps1.bucket_rows = 1;
+    k_steps1.bucket_slots = 1;
+    k_steps1.head_kind = nc::StepHeadKind::pruned_argmax;
+    k_steps1.step_kind = nc::StepKind::mtp_propose;
+    k_steps1.flags = 0;
+    k_steps1.mtp_steps = 1;
+
+    nc::StepGraphKey k_early0 = k_steps1;
+    k_early0.flags = static_cast<uint16_t>(nc::k_step_mtp_early_stop);
+    k_early0.mtp_steps = 0;
+    nc::StepGraphKey k_early1 = k_early0;
+    k_early1.mtp_steps = 1;
+    SEPPIA_TEST_CHECK(!(k_steps1 == k_early0));
+    SEPPIA_TEST_CHECK(!(k_steps1 == k_early1));
+
+    for (const auto& chain : {chain_a, chain_b}) {
+        *host_tok_in = chain[0];
+        CUDA_CHECK(cudaMemcpyAsync(dev_step_tok, host_tok_in, sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        const auto res = model::capture_or_replay(
+            graph_cache, k_steps1, static_cast<cudaStream_t>(stream), [&] {
+                nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), stream);
+                nn::Embedding{w_embed, nullptr, &gpu.paths, 1e-5f}.forward(
+                    c, dev_step_tok, 1, nn::Tensor<__nv_bfloat16>{dev_h1, 1, hidden});
+                kernels::head::pruned::argmax(dev_h1, 1, w_unembed, idx, dev_prop_tokens, pws,
+                                              c.stream, nullptr, 30.0f, nullptr);
+            });
+        SEPPIA_TEST_CHECK(res.status != model::GraphReplay::fallback);
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+        int32_t got_tok = -1;
+        CUDA_CHECK(cudaMemcpy(&got_tok, dev_prop_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(got_tok, chain[1]);
+    }
+
     graph_cache.clear(stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 }

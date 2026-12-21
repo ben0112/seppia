@@ -309,8 +309,18 @@ SpecStats NemochonkRuntime::run_spec_decode(
                     k_draft = prop.host_count;
                     used_device_handoff = true;
                 } else {
-                    k_draft = download_draft_tokens(prop, max_verify - 1, &host_count_tmp,
-                                                    draft_host.data(), s);
+                    const std::span<const int32_t> cached_host =
+                        (mtp_drafter_ != nullptr && !used_suffix_bypass)
+                            ? mtp_drafter_->last_proposed_tokens()
+                            : std::span<const int32_t>{};
+                    if (!cached_host.empty()) {
+                        k_draft = std::min<int>(static_cast<int>(cached_host.size()),
+                                                max_verify - 1);
+                        std::copy_n(cached_host.data(), k_draft, draft_host.data());
+                    } else {
+                        k_draft = download_draft_tokens(prop, max_verify - 1, &host_count_tmp,
+                                                        draft_host.data(), s);
+                    }
                     if (want_tail_ext && k_draft > 0 && k_draft + 2 <= max_verify - 1) {
                         std::array<int32_t, 4> extra_toks{};
                         const int max_add = std::min(4, (max_verify - 1) - k_draft);
@@ -580,9 +590,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 static_cast<int32_t>(std::min(keep_acc + 1, kernels::k_max_tree_nodes));
             st.pending_gdp.solo_active = true;
             st.pending_gdp.solo_commit = round_gdp_commit;
-            const uint64_t verify_captures_before = step_graph_captures_;
-        const auto verify_t0 = clock_now();
-        flush_pending_gdp_if_needed(s);
+            flush_pending_gdp_if_needed(s);
         }
         if (is_tree && kv::is_sealed(st.kv_fmt) && st.num_dsa > 0) {
             kernels::attn::GqaSealStep st_seal{

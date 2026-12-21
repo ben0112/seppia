@@ -96,6 +96,10 @@ class MtpDrafter final : public draft::Drafter {
         return std::span<const float>(last_step_probs_.data(),
                                       static_cast<std::size_t>(last_step_prob_count_));
     }
+    std::span<const int32_t> last_proposed_tokens() const noexcept {
+        return std::span<const int32_t>(host_prop_tokens_.data(),
+                                        static_cast<std::size_t>(last_step_prob_count_));
+    }
     double last_draft_step_ms() const noexcept { return last_draft_step_ms_; }
     bool is_per_step_gated(float temperature) const noexcept;
     void set_active_steps(int steps) noexcept;

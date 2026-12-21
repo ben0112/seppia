@@ -60,7 +60,7 @@ void MtpDrafter::set_active_steps(int steps) noexcept {
 }
 
 bool MtpDrafter::is_per_step_gated(float temperature) const noexcept {
-    if (temperature > 0.0f) return false;
+    if (active_steps_ <= 1 || temperature > 0.0f) return false;
     if (min_confidence_explicit_ && min_confidence_ > 0.0f) return true;
     return policy_ != nullptr && rt_.state().pruned_unembed.ready;
 }
@@ -441,6 +441,8 @@ void MtpDrafter::observe_shortlist_tokens(std::span<const int32_t> tokens) noexc
 }
 
 draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+    last_step_prob_count_ = 0;
+    last_draft_step_ms_ = 0.0;
     const int count = std::min<int>(static_cast<int>(tokens.size()), k_max_decode_m - 1);
     if (count > 0) {
         HostStepSlot& slot = next_host_stage();
@@ -577,8 +579,10 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
     const int dsa_horizon = sparse ? dsa_horizon_from_bucket(h_bucket, max_ctx_) : 0;
     const bool greedy = (temperature <= 0.0f);
     const bool has_pruned = rt_.state().pruned_unembed.ready;
-    const bool explicit_min_conf = (min_confidence_explicit_ && min_confidence_ > 0.0f && greedy);
-    const bool calibrated_chain = (policy_ != nullptr && greedy && has_pruned && !explicit_min_conf);
+    const bool explicit_min_conf =
+        (steps > 1 && min_confidence_explicit_ && min_confidence_ > 0.0f && greedy);
+    const bool calibrated_chain =
+        (steps > 1 && policy_ != nullptr && greedy && has_pruned && !explicit_min_conf);
 
     if (explicit_min_conf || calibrated_chain) {
         const weights::Dense* head_d0_fallback = nullptr;
