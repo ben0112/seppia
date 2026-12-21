@@ -236,7 +236,7 @@ DoctorModelReport probe_model_path(const fs::path& path) {
             const models::Family* fam = models::find_family(det.family);
             m.family = fam != nullptr ? std::string(fam->name) : det.arch_name;
             if (!m.has_mtp) {
-                if (det.config.has_mtp) {
+                if (det.config.has_mtp || det.config.num_nextn_predict_layers > 0) {
                     m.has_mtp = true;
                     m.mtp = "native";
                 } else if (auto sidecar = models::discover_sidecar_drafter(det.family, resolved);

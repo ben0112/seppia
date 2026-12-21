@@ -19,7 +19,7 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
                                              const gpu::ModelFootprint& footprint,
                                              const gpu::MemoryPlan& plan,
                                              const gpu::ResidencySummary& residency,
-                                             bool eff_drafter, bool drafter_dropped_for_vram) {
+                                             bool has_drafter, bool drafter_dropped_for_vram) {
     draft::Settings draft_settings = resolved.options.drafter;
     if (!draft_settings.weights_path.has_value() && probe_in.drafter_path.has_value()) {
         draft_settings.weights_path = probe_in.drafter_path;
@@ -42,7 +42,7 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
         !plan.cards.empty()
             ? vram::sat_sub(plan.cards[0].estimated_free_vram_bytes, plan.cards[0].vram_floor_bytes)
             : std::size_t{0},
-        eff_drafter ? footprint.drafter_bytes : std::size_t{0});
+        has_drafter ? footprint.drafter_bytes : std::size_t{0});
 
     const AutoSpecContext spec_ctx{
         .facts = facts,
@@ -57,7 +57,7 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
         .draft_ctx_tokens = plan.fitted_ctx_tokens,
         .probe_warning = nullptr,
         .family = detected.family,
-        .drafter_budgeted_bytes = eff_drafter ? footprint.drafter_bytes : std::size_t{0},
+        .drafter_budgeted_bytes = has_drafter ? footprint.drafter_bytes : std::size_t{0},
         .drafter_off_reason = drafter_res.off_reason,
     };
     const draft::AutoSpecPlan spec = plan_auto_spec(resolved, plan, spec_ctx);
@@ -105,7 +105,7 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             plan.resident_ratio = residency.resident_ratio;
             plan.spec_plan = build_spec_plan_summary(
                 hw, detected, resolved, mem.probe_in, mem.footprint, plan, residency,
-                mem.eff_drafter, mem.drafter_dropped_for_vram);
+                mem.has_drafter, mem.drafter_dropped_for_vram);
         } else {
             plan.resident_layers = 0;
             plan.total_layers = 0;

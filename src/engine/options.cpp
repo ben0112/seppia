@@ -835,17 +835,17 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
     const bool allow_dflash2 = !requested.has_value() || *requested == draft::Kind::dflash2 ||
                                *requested == draft::Kind::hybrid;
     if (allow_dflash2) {
-        if (auto df = dflash2::discover_checkpoint(options.model_path); df.has_value()) {
-            return df;
+        if (auto path = dflash2::discover_checkpoint(options.model_path); path.has_value()) {
+            return path;
         }
     }
     const bool allow_sidecar = !has_native_mtp &&
                                (!requested.has_value() || *requested == draft::Kind::mtp ||
                                 *requested == draft::Kind::hybrid);
     if (allow_sidecar) {
-        if (auto sc = models::discover_sidecar_drafter(detected.family, options.model_path);
-            sc.has_value()) {
-            return sc;
+        if (auto path = models::discover_sidecar_drafter(detected.family, options.model_path);
+            path.has_value()) {
+            return path;
         }
     }
     return std::nullopt;
@@ -906,6 +906,10 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
     if (!requested.has_value() && dropped_for_vram) {
         return {draft::Kind::none, "insufficient VRAM"};
     }
+    const auto is_neural_drafter = [](draft::Kind k) noexcept {
+        return k == draft::Kind::dspark || k == draft::Kind::dflash2 || k == draft::Kind::mtp ||
+               k == draft::Kind::hybrid;
+    };
     draft::Kind kind = requested.value_or(resolved.profile.drafter);
     std::string off_reason;
     if (!requested.has_value() && kind != draft::Kind::none) {
@@ -929,8 +933,7 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
             }
             if (family_default != draft::Kind::none) {
                 kind = family_default;
-            } else if (kind == draft::Kind::dspark || kind == draft::Kind::hybrid ||
-                       kind == draft::Kind::mtp) {
+            } else if (is_neural_drafter(kind)) {
                 kind = draft::Kind::none;
                 off_reason = has_path ? "unsupported drafter" : "no drafter found";
             }
@@ -940,9 +943,7 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
         (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark || kind == draft::Kind::mtp)) {
         kind = draft::Kind::hybrid;
     }
-    if (!has_shared_embed &&
-        (kind == draft::Kind::dspark || kind == draft::Kind::dflash2 || kind == draft::Kind::mtp ||
-         kind == draft::Kind::hybrid)) {
+    if (!has_shared_embed && is_neural_drafter(kind)) {
         kind = draft::Kind::none;
         off_reason = "no shared embeddings";
     }
@@ -997,17 +998,17 @@ MemoryPlanResult plan_model_memory(const ResolvedOptions& resolved,
         out.probe_in = build_footprint_probe_input(resolved, detected, allow_drafter);
         if (!devices.empty()) out.probe_in.facts = devices[0].facts;
         out.footprint = models::probe_footprint(detected, out.probe_in);
-        out.eff_drafter =
+        out.has_drafter =
             allow_drafter &&
             has_attachable_drafter(resolved, detected, out.probe_in, out.footprint);
-        gpu::PlanRequest req = build_plan_request(resolved, out.eff_drafter);
+        gpu::PlanRequest req = build_plan_request(resolved, out.has_drafter);
         if (req.kv_grow && !vmm_supported) req.kv_grow = false;
         out.plan = gpu::plan_memory(devices, host, out.footprint, req);
         return out;
     };
 
     MemoryPlanResult res = run_once(wants_drafter);
-    if (!res.plan.is_feasible && res.eff_drafter &&
+    if (!res.plan.is_feasible && res.has_drafter &&
         !resolved.options.overrides.drafter.has_value()) {
         MemoryPlanResult retry = run_once(false);
         if (retry.plan.is_feasible) {

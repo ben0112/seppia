@@ -549,9 +549,9 @@ std::string ArgParser::help(bool all) const {
         const std::vector<std::string> conflicts = conflicts_with(a.name);
         if (!conflicts.empty() && help_text.find("mutually exclusive") == std::string::npos) {
             help_text += " (mutually exclusive with ";
-            for (std::size_t ci = 0; ci < conflicts.size(); ++ci) {
-                if (ci > 0) help_text += ", ";
-                help_text += conflicts[ci];
+            for (std::size_t idx = 0; idx < conflicts.size(); ++idx) {
+                if (idx > 0) help_text += ", ";
+                help_text += conflicts[idx];
             }
             help_text += ')';
         }

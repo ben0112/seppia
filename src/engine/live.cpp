@@ -153,7 +153,7 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     if (facts_out != nullptr) *facts_out = devices[0].facts;
     if (detected_out != nullptr) *detected_out = detected;
     if (drafter_budgeted_bytes_out != nullptr) {
-        *drafter_budgeted_bytes_out = mem.eff_drafter ? mem.footprint.drafter_bytes : std::size_t{0};
+        *drafter_budgeted_bytes_out = mem.has_drafter ? mem.footprint.drafter_bytes : std::size_t{0};
     }
     if (drafter_dropped_for_vram_out != nullptr) {
         *drafter_dropped_for_vram_out = mem.drafter_dropped_for_vram;
@@ -213,21 +213,18 @@ class LiveEngine final : public Engine {
         (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
+        const bool enable_drafter =
+            resolved.profile.drafter != draft::Kind::none && !drafter_dropped_for_vram;
         models::RuntimeConfig cfg = make_runtime_config(
-            resolved, facts, plan, resolved.options.use_pruned_unembed,
-            resolved.profile.drafter != draft::Kind::none && !drafter_dropped_for_vram);
+            resolved, facts, plan, resolved.options.use_pruned_unembed, enable_drafter);
         cfg.model = detected.config;
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         draft::Settings draft_settings = resolved.options.drafter;
-        if (!draft_settings.weights_path.has_value()) {
-            draft_settings.weights_path = discover_drafter_path(
-                resolved, detected,
-                resolved.profile.drafter != draft::Kind::none && !drafter_dropped_for_vram,
-                runtime_->has_native_mtp());
-        }
+        draft_settings.weights_path = discover_drafter_path(
+            resolved, detected, enable_drafter, runtime_->has_native_mtp());
         const bool has_dflash2_path = draft_settings.weights_path.has_value() &&
                                       dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
         const DrafterResolution drafter_res = resolve_drafter(
@@ -649,10 +646,10 @@ class LiveEngine final : public Engine {
                                    ? auto_plan.summary_label
                                    : std::string(drafter_->display_name());
             st.drafter_workspace_bytes = drafter_->workspace_bytes();
-        } else if (!auto_plan.summary_label.empty()) {
-            st.drafter_label = auto_plan.summary_label;
         } else if (drafter_kind != draft::Kind::none) {
             st.drafter_label = "off (unavailable)";
+        } else if (!auto_plan.summary_label.empty()) {
+            st.drafter_label = auto_plan.summary_label;
         }
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;
         const models::KvMemoryStats kv_mem = runtime_->kv_memory_stats();

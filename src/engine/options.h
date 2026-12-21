@@ -72,7 +72,7 @@ struct MemoryPlanResult {
     gpu::MemoryPlan plan{};
     models::FootprintProbeInput probe_in{};
     gpu::ModelFootprint footprint{};
-    bool eff_drafter = false;
+    bool has_drafter = false;
     bool drafter_dropped_for_vram = false;
 };
 
