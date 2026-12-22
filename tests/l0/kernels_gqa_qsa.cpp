@@ -2617,6 +2617,100 @@ void test_qsa_radix_tie_shortcircuit_deterministic(const GpuContext& gpu) {
         }
     }
 
+    {
+        const uint8_t e15 = f32_to_e4m3(1.5f);
+        auto run_nan_matrix = [&](const char* tag, int m_rows, uint8_t b0, uint8_t b1, uint8_t b2,
+                                  uint8_t b3, bool single_cta) {
+            std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+            for (int b = 0; b < k_n_blocks; ++b) {
+                const std::size_t off = static_cast<std::size_t>(b) * k_qsa_d;
+                if (b < 1000) {
+                    p[off + 0] = b0;
+                    p[off + 1] = b1;
+                    p[off + 2] = b2;
+                    p[off + 3] = b3;
+                } else {
+                    p[off + 0] = e15;
+                    p[off + 1] = e15;
+                    p[off + 2] = e15;
+                    p[off + 3] = e15;
+                }
+            }
+            std::vector<uint16_t> q_vec(static_cast<std::size_t>(m_rows) * k_qsa_d, 0u);
+            const uint16_t one = f32_to_bf16(1.0f);
+            for (int mi = 0; mi < m_rows; ++mi) {
+                const std::size_t qoff = static_cast<std::size_t>(mi) * k_qsa_d;
+                q_vec[qoff + 0] = one;
+                q_vec[qoff + 1] = one;
+                q_vec[qoff + 2] = one;
+                q_vec[qoff + 3] = one;
+            }
+            std::vector<uint16_t> qw_vec(static_cast<std::size_t>(m_rows), one);
+            DeviceArray<uint8_t> d_pool(p);
+            DeviceArray<uint16_t> d_q(q_vec);
+            DeviceArray<uint16_t> d_qw(qw_vec);
+            const std::size_t score_b = static_cast<std::size_t>(m_rows) *
+                                        static_cast<std::size_t>(k_n_blocks) * sizeof(float);
+            const std::size_t ws_b =
+                single_cta ? score_b : attn::qsa_index_select_scratch_bytes(m_rows, k_n_blocks);
+            DeviceArray<uint8_t> d_ws(ws_b);
+            DeviceArray<int32_t> d_sel(static_cast<std::size_t>(m_rows) * k_top);
+            DeviceArray<int32_t> d_cnt(static_cast<std::size_t>(m_rows));
+
+            attn::QsaIndexSelect sel{};
+            sel.q_idx = d_q.get();
+            sel.k_pool_fp8 = d_pool.get();
+            sel.m = m_rows;
+            sel.q_heads = 1;
+            sel.head_dim = k_qsa_d;
+            sel.compress_ratio = k_ratio;
+            sel.budget_tokens = k_top * k_ratio;
+            sel.pos0 = k_n_blocks - 1;
+            sel.max_blocks = k_n_blocks;
+            sel.scratch = d_ws.get();
+            sel.scratch_bytes = ws_b;
+            sel.selected_blocks = d_sel.get();
+            sel.selected_counts = d_cnt.get();
+            sel.sort_output = true;
+            sel.q_weights_bf16 = d_qw.get();
+            sel.score_scale = 1.0f;
+            attn::qsa_index_select(sel, gpu.stream.get());
+            gpu.sync();
+
+            const auto got_cnt = d_cnt.download();
+            const auto got_sel = d_sel.download();
+            for (int mi = 0; mi < m_rows; ++mi) {
+                SEPPIA_TEST_EQ(got_cnt[static_cast<std::size_t>(mi)], k_top);
+                const std::size_t base = static_cast<std::size_t>(mi) * k_top;
+                for (int i = 0; i < k_top; ++i) {
+                    SEPPIA_TEST_EQ(got_sel[base + static_cast<std::size_t>(i)], 1000 + i);
+                }
+            }
+            std::printf("  qsa_radix_tie[%s] m=%d single=%d: PASS\n", tag, m_rows,
+                        int(single_cta));
+        };
+        struct NanQuad {
+            const char* name;
+            uint8_t b0;
+            uint8_t b1;
+            uint8_t b2;
+            uint8_t b3;
+        };
+        const NanQuad quads[] = {
+            {"qnan_pos_pair", 0x7Fu, 0x7Fu, 0x7Fu, 0x7Fu},
+            {"qnan_neg_pair", 0xFFu, 0xFFu, 0xFFu, 0xFFu},
+            {"asym_nan_lo_pos", 0x7Fu, e15, e15, e15},
+            {"asym_nan_hi_pos", e15, 0x7Fu, e15, e15},
+            {"asym_nan_lo_neg", e15, e15, 0xFFu, e15},
+            {"asym_nan_hi_neg", e15, e15, e15, 0xFFu},
+        };
+        for (int m_rows : {1, 8, 64}) {
+            for (const auto& qd : quads) {
+                run_nan_matrix(qd.name, m_rows, qd.b0, qd.b1, qd.b2, qd.b3, m_rows == 1);
+            }
+        }
+    }
+
     for (int eq_cnt : {1023, 1024, 1025}) {
         std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
         const uint8_t e4 = f32_to_e4m3(4.0f);
