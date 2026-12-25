@@ -506,7 +506,8 @@ std::string_view lstrip_ascii_spaces_view(std::string_view s) noexcept {
 
 std::string build_recipient_header_ebnf(const std::vector<ToolEntry>& tools,
                                         const ChatFormat::GrammarSpec& spec,
-                                        bool include_thinking, bool allow_role_prefix) {
+                                        bool include_primary_thinking, bool include_alt_thinking,
+                                        bool allow_role_prefix) {
     const std::string_view full_pfx = spec.recipient_prefix;
     const std::string_view bare_pfx = lstrip_ascii_spaces_view(full_pfx);
     std::vector<std::string> prefixes;
@@ -532,9 +533,11 @@ std::string build_recipient_header_ebnf(const std::vector<ToolEntry>& tools,
             recipients.push_back(std::move(val));
         }
     };
-    if (include_thinking) {
-        if (!spec.thinking_channel.empty()) add_unique(std::string(spec.thinking_channel));
-        if (!spec.thinking_channel_alt.empty()) add_unique(std::string(spec.thinking_channel_alt));
+    if (include_primary_thinking && !spec.thinking_channel.empty()) {
+        add_unique(std::string(spec.thinking_channel));
+    }
+    if (include_alt_thinking && !spec.thinking_channel_alt.empty()) {
+        add_unique(std::string(spec.thinking_channel_alt));
     }
     for (const ToolEntry& entry : tools) {
         if (!is_reserved(entry.name)) add_unique(entry.name);
@@ -1391,20 +1394,25 @@ class RecipientToolConstraint final : public TokenConstraint {
         std::string_view recipient_prefix;
         std::string_view thinking_channel;
         std::string_view thinking_channel_alt;
-        bool enable_thinking = false;
+        std::vector<std::string> tool_names;
+        bool enable_primary_thinking = false;
+        bool enable_alt_thinking = false;
         bool parallel_tool_calls = true;
         bool allow_bare_recipient_switch = false;
     };
 
     RecipientToolConstraint(const xgrammar::CompiledGrammar& initial_header_compiled,
+                            const xgrammar::CompiledGrammar& post_think_alt_header_compiled,
                             const xgrammar::CompiledGrammar& post_start_header_compiled,
                             const xgrammar::CompiledGrammar& bare_tool_header_compiled,
-                            const xgrammar::CompiledGrammar& body_compiled, Config cfg,
-                            std::span<const int32_t> prefill_ids)
+                            const xgrammar::CompiledGrammar& any_body_compiled,
+                            const std::vector<xgrammar::CompiledGrammar>& per_tool_body_compiled,
+                            Config cfg, std::span<const int32_t> prefill_ids)
         : initial_header_matcher_(initial_header_compiled),
+          post_think_alt_header_matcher_(post_think_alt_header_compiled),
           post_start_header_matcher_(post_start_header_compiled),
           bare_tool_header_matcher_(bare_tool_header_compiled),
-          body_matcher_(body_compiled),
+          any_body_matcher_(any_body_compiled),
           vocab_size_(cfg.vocab_size),
           bitmask_words_(xgrammar::GetBitmaskSize(cfg.vocab_size)),
           tokenizer_(cfg.tokenizer),
@@ -1415,15 +1423,30 @@ class RecipientToolConstraint final : public TokenConstraint {
           recipient_prefix_(cfg.recipient_prefix),
           thinking_channel_(cfg.thinking_channel),
           thinking_channel_alt_(cfg.thinking_channel_alt),
-          enable_thinking_(cfg.enable_thinking),
+          tool_names_(std::move(cfg.tool_names)),
+          enable_primary_thinking_(cfg.enable_primary_thinking),
+          enable_alt_thinking_(cfg.enable_alt_thinking),
           parallel_tool_calls_(cfg.parallel_tool_calls),
           allow_bare_recipient_switch_(cfg.allow_bare_recipient_switch) {
+        per_tool_body_matchers_.reserve(per_tool_body_compiled.size());
+        for (const auto& cg : per_tool_body_compiled) {
+            per_tool_body_matchers_.emplace_back(cg);
+        }
         if (!prefill_ids.empty() && prefill_ids.back() == message_sep_token_) {
             const std::string prefill_text =
                 tokenizer_->decode_lossy(prefill_ids.subspan(0, prefill_ids.size() - 1));
-            phase_ = (enable_thinking_ && is_thinking_header(prefill_text))
-                         ? Phase::thinking_body
-                         : Phase::tool_body;
+            const std::string_view rec = extract_recipient(prefill_text);
+            if (enable_primary_thinking_ && !thinking_channel_.empty() &&
+                rec == thinking_channel_) {
+                phase_ = Phase::thinking_body;
+            } else if (enable_alt_thinking_ && !thinking_channel_alt_.empty() &&
+                       rec == thinking_channel_alt_) {
+                alt_thinking_used_ = true;
+                phase_ = Phase::thinking_body;
+            } else {
+                active_tool_idx_ = resolve_tool_index(rec);
+                phase_ = Phase::tool_body;
+            }
         } else {
             phase_ = Phase::initial_header;
         }
@@ -1439,6 +1462,9 @@ class RecipientToolConstraint final : public TokenConstraint {
         if (phase_ == Phase::done) return false;
         if (phase_ == Phase::initial_header) {
             return fill_header_bitmask(initial_header_matcher_, dst_words, word_count);
+        }
+        if (phase_ == Phase::post_think_alt_header) {
+            return fill_header_bitmask(post_think_alt_header_matcher_, dst_words, word_count);
         }
         if (phase_ == Phase::post_start_header) {
             return fill_header_bitmask(post_start_header_matcher_, dst_words, word_count);
@@ -1482,14 +1508,15 @@ class RecipientToolConstraint final : public TokenConstraint {
             return true;
         }
         if (phase_ == Phase::tool_body) {
-            if (body_matcher_.IsTerminated()) {
+            xgrammar::GrammarMatcher& body = active_body_matcher();
+            if (body.IsTerminated()) {
                 std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
             } else {
-                fill_matcher_bitmask(body_matcher_, vocab_size_, bitmask_words_, dst_words,
-                                     word_count, true);
+                fill_matcher_bitmask(body, vocab_size_, bitmask_words_, dst_words, word_count,
+                                     true);
             }
             clear_control_tokens(dst_words, word_count);
-            if (body_matcher_.IsCompleted()) {
+            if (body.IsCompleted()) {
                 for (const int32_t stop_id : hard_stop_ids_) {
                     add_allowed_token(dst_words, word_count, stop_id);
                 }
@@ -1506,44 +1533,60 @@ class RecipientToolConstraint final : public TokenConstraint {
     bool try_accept(int32_t token) override {
         if (phase_ == Phase::initial_header) {
             return accept_header_token(initial_header_matcher_, MatcherKind::initial_header, token,
-                                       enable_thinking_);
+                                       enable_primary_thinking_,
+                                       enable_alt_thinking_ && !alt_thinking_used_);
+        }
+        if (phase_ == Phase::post_think_alt_header) {
+            return accept_header_token(post_think_alt_header_matcher_,
+                                       MatcherKind::post_think_alt_header, token, false,
+                                       enable_alt_thinking_ && !alt_thinking_used_);
         }
         if (phase_ == Phase::post_start_header) {
             return accept_header_token(post_start_header_matcher_, MatcherKind::post_start_header,
-                                       token, false);
+                                       token, false, false);
         }
         if (phase_ == Phase::bare_tool_header) {
             return accept_header_token(bare_tool_header_matcher_, MatcherKind::bare_tool_header,
-                                       token, false);
+                                       token, false, false);
         }
         if (phase_ == Phase::thinking_body) {
             if (contains_token(hard_stop_ids_, token) || token == message_sep_token_) return false;
             if (soft_stop_token_.has_value() && token == *soft_stop_token_) {
                 const int snap_idx = save_snapshot();
-                history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, snap_idx});
+                history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, snap_idx,
+                                        alt_thinking_used_, active_tool_idx_});
                 header_buf_.clear();
                 phase_ = Phase::after_think_eom;
                 return true;
             }
             if (turn_open_token_.has_value() && token == *turn_open_token_) {
                 const int snap_idx = save_snapshot();
-                history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, snap_idx});
+                history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, snap_idx,
+                                        alt_thinking_used_, active_tool_idx_});
                 header_buf_.clear();
-                phase_ = Phase::post_start_header;
+                phase_ = (!alt_thinking_used_ && enable_alt_thinking_)
+                             ? Phase::post_think_alt_header
+                             : Phase::post_start_header;
                 return true;
             }
-            history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1});
+            history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1,
+                                    alt_thinking_used_, active_tool_idx_});
             return true;
         }
         if (phase_ == Phase::after_think_eom || phase_ == Phase::after_tool_eom) {
             if (phase_ == Phase::after_tool_eom && contains_token(hard_stop_ids_, token)) {
-                history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1});
+                history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1,
+                                        alt_thinking_used_, active_tool_idx_});
                 phase_ = Phase::done;
                 return true;
             }
             if (turn_open_token_.has_value() && token == *turn_open_token_) {
-                history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1});
-                phase_ = Phase::post_start_header;
+                history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1,
+                                        alt_thinking_used_, active_tool_idx_});
+                phase_ =
+                    (phase_ == Phase::after_think_eom && !alt_thinking_used_ && enable_alt_thinking_)
+                        ? Phase::post_think_alt_header
+                        : Phase::post_start_header;
                 return true;
             }
             if (allow_bare_recipient_switch_ && !is_blocked_special(token) &&
@@ -1551,46 +1594,53 @@ class RecipientToolConstraint final : public TokenConstraint {
                 bare_tool_header_matcher_.AcceptToken(token)) {
                 const std::size_t prev_len = header_buf_.size();
                 header_buf_.append(tokenizer_->token_bytes_view(token));
-                history_.push_back(Step{phase_, prev_len, MatcherKind::bare_tool_header, -1});
+                history_.push_back(Step{phase_, prev_len, MatcherKind::bare_tool_header, -1,
+                                        alt_thinking_used_, active_tool_idx_});
                 phase_ = Phase::bare_tool_header;
                 return true;
             }
             return false;
         }
         if (phase_ == Phase::tool_body) {
-            if (body_matcher_.IsCompleted()) {
+            xgrammar::GrammarMatcher& body = active_body_matcher();
+            if (body.IsCompleted()) {
                 if (contains_token(hard_stop_ids_, token)) {
-                    history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1});
+                    history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1,
+                                            alt_thinking_used_, active_tool_idx_});
                     phase_ = Phase::done;
                     return true;
                 }
                 if (soft_stop_token_.has_value() && token == *soft_stop_token_) {
                     if (parallel_tool_calls_) {
                         const int snap_idx = save_snapshot();
+                        history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none,
+                                                snap_idx, alt_thinking_used_, active_tool_idx_});
+                        alt_thinking_used_ = true;
                         post_start_header_matcher_.Reset();
                         bare_tool_header_matcher_.Reset();
-                        body_matcher_.Reset();
+                        body.Reset();
+                        active_tool_idx_ = -1;
                         header_buf_.clear();
-                        history_.push_back(
-                            Step{phase_, header_buf_.size(), MatcherKind::none, snap_idx});
                         phase_ = Phase::after_tool_eom;
                     } else {
-                        history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1});
+                        history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1,
+                                                alt_thinking_used_, active_tool_idx_});
                         phase_ = Phase::forcing_stop;
                     }
                     return true;
                 }
             }
-            if (is_blocked_special(token) || body_matcher_.IsTerminated() ||
-                !body_matcher_.AcceptToken(token)) {
+            if (is_blocked_special(token) || body.IsTerminated() || !body.AcceptToken(token)) {
                 return false;
             }
-            history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::body, -1});
+            history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::body, -1,
+                                    alt_thinking_used_, active_tool_idx_});
             return true;
         }
         if (phase_ == Phase::forcing_stop) {
             if (!contains_token(hard_stop_ids_, token)) return false;
-            history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1});
+            history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1,
+                                    alt_thinking_used_, active_tool_idx_});
             phase_ = Phase::done;
             return true;
         }
@@ -1614,6 +1664,9 @@ class RecipientToolConstraint final : public TokenConstraint {
             } else if (s.matcher_kind == MatcherKind::initial_header) {
                 initial_header_matcher_.Rollback(1);
                 header_buf_.resize(s.prev_header_len);
+            } else if (s.matcher_kind == MatcherKind::post_think_alt_header) {
+                post_think_alt_header_matcher_.Rollback(1);
+                header_buf_.resize(s.prev_header_len);
             } else if (s.matcher_kind == MatcherKind::post_start_header) {
                 post_start_header_matcher_.Rollback(1);
                 header_buf_.resize(s.prev_header_len);
@@ -1621,9 +1674,17 @@ class RecipientToolConstraint final : public TokenConstraint {
                 bare_tool_header_matcher_.Rollback(1);
                 header_buf_.resize(s.prev_header_len);
             } else if (s.matcher_kind == MatcherKind::body) {
-                body_matcher_.Rollback(1);
+                if (s.prev_active_tool_idx >= 0 &&
+                    s.prev_active_tool_idx < static_cast<int>(per_tool_body_matchers_.size())) {
+                    per_tool_body_matchers_[static_cast<std::size_t>(s.prev_active_tool_idx)]
+                        .Rollback(1);
+                } else {
+                    any_body_matcher_.Rollback(1);
+                }
             }
             phase_ = s.prev_phase;
+            alt_thinking_used_ = s.prev_alt_thinking_used;
+            active_tool_idx_ = s.prev_active_tool_idx;
         }
         history_.resize(static_cast<std::size_t>(mark));
     }
@@ -1633,6 +1694,7 @@ class RecipientToolConstraint final : public TokenConstraint {
         initial_header,
         thinking_body,
         after_think_eom,
+        post_think_alt_header,
         post_start_header,
         bare_tool_header,
         tool_body,
@@ -1644,6 +1706,7 @@ class RecipientToolConstraint final : public TokenConstraint {
     enum class MatcherKind : uint8_t {
         none,
         initial_header,
+        post_think_alt_header,
         post_start_header,
         bare_tool_header,
         body,
@@ -1654,14 +1717,26 @@ class RecipientToolConstraint final : public TokenConstraint {
         std::size_t prev_header_len = 0;
         MatcherKind matcher_kind = MatcherKind::none;
         int snapshot_idx = -1;
+        bool prev_alt_thinking_used = false;
+        int prev_active_tool_idx = -1;
     };
 
     struct Snapshot {
         std::string header_buf;
+        xgrammar::GrammarMatcher post_think_alt_header_matcher{xgrammar::NullObj{}};
         xgrammar::GrammarMatcher post_start_header_matcher{xgrammar::NullObj{}};
         xgrammar::GrammarMatcher bare_tool_header_matcher{xgrammar::NullObj{}};
-        xgrammar::GrammarMatcher body_matcher{xgrammar::NullObj{}};
+        int saved_tool_idx = -1;
+        xgrammar::GrammarMatcher saved_body_matcher{xgrammar::NullObj{}};
     };
+
+    xgrammar::GrammarMatcher& active_body_matcher() noexcept {
+        if (active_tool_idx_ >= 0 &&
+            active_tool_idx_ < static_cast<int>(per_tool_body_matchers_.size())) {
+            return per_tool_body_matchers_[static_cast<std::size_t>(active_tool_idx_)];
+        }
+        return any_body_matcher_;
+    }
 
     bool is_blocked_special(int32_t token) const noexcept {
         return tokenizer_->is_special(token) || token == message_sep_token_ ||
@@ -1701,13 +1776,22 @@ class RecipientToolConstraint final : public TokenConstraint {
     }
 
     bool accept_header_token(xgrammar::GrammarMatcher& matcher, MatcherKind kind, int32_t token,
-                             bool allow_thinking_target) {
+                             bool allow_primary_thinking, bool allow_alt_thinking) {
         if (token == message_sep_token_) {
             if (!matcher.IsCompleted()) return false;
-            history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1});
-            phase_ = (allow_thinking_target && is_thinking_header(header_buf_))
-                         ? Phase::thinking_body
-                         : Phase::tool_body;
+            history_.push_back(Step{phase_, header_buf_.size(), MatcherKind::none, -1,
+                                    alt_thinking_used_, active_tool_idx_});
+            const std::string_view rec = extract_recipient(header_buf_);
+            if (allow_primary_thinking && !thinking_channel_.empty() && rec == thinking_channel_) {
+                phase_ = Phase::thinking_body;
+            } else if (allow_alt_thinking && !thinking_channel_alt_.empty() &&
+                       rec == thinking_channel_alt_) {
+                alt_thinking_used_ = true;
+                phase_ = Phase::thinking_body;
+            } else {
+                active_tool_idx_ = resolve_tool_index(rec);
+                phase_ = Phase::tool_body;
+            }
             return true;
         }
         if (is_blocked_special(token) || matcher.IsTerminated() || !matcher.AcceptToken(token)) {
@@ -1715,27 +1799,46 @@ class RecipientToolConstraint final : public TokenConstraint {
         }
         const std::size_t prev_len = header_buf_.size();
         header_buf_.append(tokenizer_->token_bytes_view(token));
-        history_.push_back(Step{phase_, prev_len, kind, -1});
+        history_.push_back(Step{phase_, prev_len, kind, -1, alt_thinking_used_, active_tool_idx_});
         return true;
     }
 
-    bool is_thinking_header(std::string_view buf) const noexcept {
-        std::string_view s = buf;
-        if (s.starts_with("assistant")) s.remove_prefix(9);
+    std::string_view extract_recipient(std::string_view buf) const noexcept {
+        std::string_view s = lstrip_ascii_spaces_view(buf);
+        if (s.starts_with("assistant") &&
+            (s.size() == 9 || s[9] == ' ' ||
+             (!recipient_prefix_.empty() && s.substr(9).starts_with(recipient_prefix_)))) {
+            s.remove_prefix(9);
+        }
         s = lstrip_ascii_spaces_view(s);
         const std::string_view bare = lstrip_ascii_spaces_view(recipient_prefix_);
         if (!bare.empty() && s.starts_with(bare)) s.remove_prefix(bare.size());
-        return (!thinking_channel_.empty() && s == thinking_channel_) ||
-               (!thinking_channel_alt_.empty() && s == thinking_channel_alt_);
+        return s;
+    }
+
+    int resolve_tool_index(std::string_view rec) const noexcept {
+        for (std::size_t i = 0; i < tool_names_.size(); ++i) {
+            if (tool_names_[i] == rec) return static_cast<int>(i);
+        }
+        constexpr std::string_view k_fn_prefix = "functions.";
+        if (rec.starts_with(k_fn_prefix)) {
+            const std::string_view stripped = rec.substr(k_fn_prefix.size());
+            for (std::size_t i = 0; i < tool_names_.size(); ++i) {
+                if (tool_names_[i] == stripped) return static_cast<int>(i);
+            }
+        }
+        return -1;
     }
 
     int save_snapshot() {
         const int idx = static_cast<int>(snapshots_.size());
         snapshots_.push_back(Snapshot{
             header_buf_,
+            post_think_alt_header_matcher_.Fork(),
             post_start_header_matcher_.Fork(),
             bare_tool_header_matcher_.Fork(),
-            body_matcher_.Fork(),
+            active_tool_idx_,
+            active_body_matcher().Fork(),
         });
         return idx;
     }
@@ -1745,16 +1848,25 @@ class RecipientToolConstraint final : public TokenConstraint {
                      "grammar: invalid recipient tool rollback snapshot");
         Snapshot& snap = snapshots_[static_cast<std::size_t>(idx)];
         header_buf_ = std::move(snap.header_buf);
+        post_think_alt_header_matcher_ = std::move(snap.post_think_alt_header_matcher);
         post_start_header_matcher_ = std::move(snap.post_start_header_matcher);
         bare_tool_header_matcher_ = std::move(snap.bare_tool_header_matcher);
-        body_matcher_ = std::move(snap.body_matcher);
+        if (snap.saved_tool_idx >= 0 &&
+            snap.saved_tool_idx < static_cast<int>(per_tool_body_matchers_.size())) {
+            per_tool_body_matchers_[static_cast<std::size_t>(snap.saved_tool_idx)] =
+                std::move(snap.saved_body_matcher);
+        } else {
+            any_body_matcher_ = std::move(snap.saved_body_matcher);
+        }
         snapshots_.resize(static_cast<std::size_t>(idx));
     }
 
     xgrammar::GrammarMatcher initial_header_matcher_;
+    xgrammar::GrammarMatcher post_think_alt_header_matcher_;
     xgrammar::GrammarMatcher post_start_header_matcher_;
     xgrammar::GrammarMatcher bare_tool_header_matcher_;
-    xgrammar::GrammarMatcher body_matcher_;
+    xgrammar::GrammarMatcher any_body_matcher_;
+    std::vector<xgrammar::GrammarMatcher> per_tool_body_matchers_;
     int vocab_size_ = 0;
     int bitmask_words_ = 0;
     const Tokenizer* tokenizer_ = nullptr;
@@ -1765,10 +1877,14 @@ class RecipientToolConstraint final : public TokenConstraint {
     std::string_view recipient_prefix_;
     std::string_view thinking_channel_;
     std::string_view thinking_channel_alt_;
-    bool enable_thinking_ = false;
+    std::vector<std::string> tool_names_;
+    bool enable_primary_thinking_ = false;
+    bool enable_alt_thinking_ = false;
+    bool alt_thinking_used_ = false;
     bool parallel_tool_calls_ = true;
     bool allow_bare_recipient_switch_ = false;
     Phase phase_ = Phase::initial_header;
+    int active_tool_idx_ = -1;
     std::string header_buf_;
     std::vector<Step> history_;
     std::vector<Snapshot> snapshots_;
@@ -2310,25 +2426,44 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
             std::lock_guard<std::mutex> lock(shard.mu);
             return shard.compiler->CompileGrammar(g);
         };
-        const bool can_think = enable_thinking &&
-                               (!spec.thinking_channel.empty() ||
-                                !spec.thinking_channel_alt.empty());
+        const bool can_primary_think = enable_thinking && !spec.thinking_channel.empty();
+        const bool can_alt_think = !spec.thinking_channel_alt.empty();
         xgrammar::CompiledGrammar initial_hdr{xgrammar::NullObj{}};
+        xgrammar::CompiledGrammar post_think_alt_hdr{xgrammar::NullObj{}};
         xgrammar::CompiledGrammar post_start_hdr{xgrammar::NullObj{}};
         xgrammar::CompiledGrammar bare_tool_hdr{xgrammar::NullObj{}};
-        xgrammar::CompiledGrammar body_compiled{xgrammar::NullObj{}};
+        xgrammar::CompiledGrammar any_body_compiled{xgrammar::NullObj{}};
+        std::vector<xgrammar::CompiledGrammar> per_tool_body_compiled;
+        std::vector<std::string> tool_names;
+        tool_names.reserve(allowed.size());
+        per_tool_body_compiled.reserve(allowed.size());
         try {
             const std::string bare_hdr_ebnf =
-                build_recipient_header_ebnf(allowed, spec, false, false);
+                build_recipient_header_ebnf(allowed, spec, false, false, false);
             bare_tool_hdr = compile_ebnf(bare_hdr_ebnf);
-            initial_hdr = can_think
-                              ? compile_ebnf(
-                                    build_recipient_header_ebnf(allowed, spec, true, false))
+            initial_hdr = (can_primary_think || can_alt_think)
+                              ? compile_ebnf(build_recipient_header_ebnf(
+                                    allowed, spec, can_primary_think, can_alt_think, false))
                               : bare_tool_hdr;
             post_start_hdr = compile_ebnf(
-                build_recipient_header_ebnf(allowed, spec, false, true));
-            body_compiled = compile_ebnf(
+                build_recipient_header_ebnf(allowed, spec, false, false, true));
+            post_think_alt_hdr = can_alt_think
+                                     ? compile_ebnf(build_recipient_header_ebnf(
+                                           allowed, spec, false, true, true))
+                                     : post_start_hdr;
+            any_body_compiled = compile_ebnf(
                 build_tag_tool_ebnf(allowed, spec, TagWrapMode::both, parallel_tool_calls));
+            if (allowed.size() == 1) {
+                tool_names.push_back(allowed[0].name);
+                per_tool_body_compiled.push_back(any_body_compiled);
+            } else {
+                for (const ToolEntry& entry : allowed) {
+                    tool_names.push_back(entry.name);
+                    std::vector<ToolEntry> single{entry};
+                    per_tool_body_compiled.push_back(compile_ebnf(
+                        build_tag_tool_ebnf(single, spec, TagWrapMode::both, parallel_tool_calls)));
+                }
+            }
         } catch (const GrammarError&) {
             throw;
         } catch (const std::exception& e) {
@@ -2344,11 +2479,14 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
         cfg.recipient_prefix = spec.recipient_prefix;
         cfg.thinking_channel = spec.thinking_channel;
         cfg.thinking_channel_alt = spec.thinking_channel_alt;
-        cfg.enable_thinking = can_think;
+        cfg.tool_names = std::move(tool_names);
+        cfg.enable_primary_thinking = can_primary_think;
+        cfg.enable_alt_thinking = can_alt_think;
         cfg.parallel_tool_calls = parallel_tool_calls;
         cfg.allow_bare_recipient_switch = spec.allow_bare_recipient_switch;
         return std::make_shared<RecipientToolConstraint>(
-            initial_hdr, post_start_hdr, bare_tool_hdr, body_compiled, std::move(cfg), prefill_ids);
+            initial_hdr, post_think_alt_hdr, post_start_hdr, bare_tool_hdr, any_body_compiled,
+            per_tool_body_compiled, std::move(cfg), prefill_ids);
     }
     try {
         if (spec.tool_framing == ToolFraming::inline_xml) {

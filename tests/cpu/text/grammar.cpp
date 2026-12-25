@@ -2115,6 +2115,72 @@ void test_issue547_recipient_header_constrained_tool_choice() {
         SEPPIA_TEST_EQ(parsed_par.tool_calls.size(), std::size_t{2});
         SEPPIA_TEST_EQ(parsed_par.tool_calls[0].name, std::string("get_weather"));
         SEPPIA_TEST_EQ(parsed_par.tool_calls[1].name, std::string("get_time"));
+
+        // Acyclic to=self -> to=commentary -> to=get_weather succeeds; second commentary rejected.
+        c->rollback_to(start_mark);
+        const std::string self_comm_tool =
+            " to=self<|message|>Check Tokyo weather.<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Checking weather now.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>" +
+            weather_xml + "<|eot|>";
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, self_comm_tool));
+        SEPPIA_TEST_CHECK(!c->is_active());
+        const Completion parsed_sct =
+            fmt.parse(tok.encode(self_comm_tool, true), rendered.prefill_ids);
+        SEPPIA_TEST_EQ(parsed_sct.finish_reason.value_or(""), std::string("tool_calls"));
+        SEPPIA_TEST_EQ(parsed_sct.content, std::string(""));
+        SEPPIA_TEST_EQ(parsed_sct.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parsed_sct.tool_calls[0].name, std::string("get_weather"));
+        SEPPIA_TEST_EQ(
+            Json::parse(parsed_sct.tool_calls[0].arguments).at("city").get<std::string>(),
+            std::string("Tokyo"));
+
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c, tok,
+            " to=self<|message|>Plan.<|eom|>"
+            "<|start|>assistant to=commentary<|message|>First note.<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Second note.<|eom|>"));
+
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c, tok,
+            " to=commentary<|message|>First note.<|eom|>"
+            "<|start|>assistant to=self<|message|>Plan.<|eom|>"));
+
+        // 1:1 recipient header -> <atem:invoke name="..."> binding in multi-tool mode.
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(
+            !accept_sequence(*c, tok, " to=get_weather<|message|>" + time_xml + "<|eot|>"));
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(
+            !accept_sequence(*c, tok, " to=functions.get_time<|message|>" + weather_xml + "<|eot|>"));
+        c->rollback_to(start_mark);
+        SEPPIA_TEST_CHECK(
+            accept_sequence(*c, tok, " to=functions.get_time<|message|>" + time_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        // enable_thinking=false rejects to=self while permitting one acyclic to=commentary sub-turn.
+        auto c_no_primary =
+            engine.create_tool_constraint(req, tools, true, false, rendered.prefill_ids);
+        SEPPIA_TEST_CHECK(c_no_primary != nullptr);
+        const int np_start = c_no_primary->checkpoint();
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_no_primary, tok, " to=self<|message|>plan"));
+        c_no_primary->rollback_to(np_start);
+        SEPPIA_TEST_CHECK(
+            accept_sequence(*c_no_primary, tok, " to=commentary<|message|>Checking Tokyo.<|eom|>"));
+        const int after_comm = c_no_primary->checkpoint();
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c_no_primary, tok,
+            "<|start|>assistant to=commentary<|message|>Looping.<|eom|>"));
+        c_no_primary->rollback_to(after_comm);
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c_no_primary, tok, "<|start|>assistant to=get_weather<|message|>"));
+        const int in_body = c_no_primary->checkpoint();
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_no_primary, tok, time_xml + "<|eot|>"));
+        c_no_primary->rollback_to(in_body);
+        SEPPIA_TEST_CHECK(accept_sequence(*c_no_primary, tok, weather_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c_no_primary->is_active());
     }
 
     {
